@@ -28,20 +28,20 @@ impl Palette {
         match theme {
             Theme::Dark => Self {
                 bg: 0x000000,          // CompressO OLED black1
-                surface: 0x0d0d10,     // Deep zinc card
-                surface_alt: 0x18181b, // zinc-900
-                border: 0x27272a,      // zinc-800
-                border_hover: 0x3f3f46,// zinc-700
+                surface: 0x000000,     // Pure black cards like original CompressO
+                surface_alt: 0x161618, // Subtle zinc surface for pills/tabs
+                border: 0x222226,      // Crisp subtle border
+                border_hover: 0x38383f,
                 text: 0xffffff,
-                muted: 0xa1a1aa,       // zinc-400
-                dim: 0x71717a,         // zinc-500
+                muted: 0x9ca3af,
+                dim: 0x6b7280,
                 pill_bg: 0x18181b,
                 pill_hover: 0x27272a,
                 track: 0x27272a,
             },
             Theme::Light => Self {
                 bg: 0xffffff,
-                surface: 0xfafafa,
+                surface: 0xffffff,
                 surface_alt: 0xf4f4f5,
                 border: 0xe4e4e7,
                 border_hover: 0xd4d4d8,
@@ -141,13 +141,12 @@ pub fn dim_overlay(c: &mut Canvas, alpha: u32) {
     }
 }
 
-/// Blit a PreviewBitmap centered and aspect-fitted inside `dst`.
-/// If `clip_right_logical` is Some(x), only pixels with logical x < clip_right_logical are drawn.
-/// If `clip_left_logical` is Some(x), only pixels with logical x >= clip_left_logical are drawn.
-pub fn blit_fit(
+/// Blit a PreviewBitmap centered and aspect-fitted inside `dst`, with optional rounded corners!
+pub fn blit_fit_rounded(
     c: &mut Canvas,
     dst: Rect,
     bmp: &PreviewBitmap,
+    radius_logical: i32,
     clip_left_logical: Option<i32>,
     clip_right_logical: Option<i32>,
 ) -> Rect {
@@ -169,6 +168,7 @@ pub fn blit_fit(
     let py0 = oy * k;
     let pw = draw_w * k;
     let ph = draw_h * k;
+    let rad = (radius_logical * k).min(pw / 2).min(ph / 2).max(0);
 
     let min_x = clip_left_logical.map(|v| v * k).unwrap_or(0).max(px0).max(0);
     let max_x = clip_right_logical
@@ -182,11 +182,22 @@ pub fn blit_fit(
     }
 
     for y in py0.max(0)..(py0 + ph).min(max_h) {
+        let dy = rad - (y - py0).min(py0 + ph - 1 - y);
+        let inset = if dy > 0 {
+            (rad as f32 - ((rad * rad) as f32 - (dy as f32 - 0.5).powi(2)).sqrt()).ceil() as i32
+        } else {
+            0
+        };
+        let rx_min = min_x.max(px0 + inset);
+        let rx_max = max_x.min(px0 + pw - inset);
+        if rx_max <= rx_min {
+            continue;
+        }
         let src_y = (((y - py0) as i64 * bmp.height as i64) / ph as i64)
             .clamp(0, bmp.height as i64 - 1) as i32;
         let row_src = (src_y * bmp.width) as usize;
         let row_dst = (y * stride) as usize;
-        for x in min_x..max_x {
+        for x in rx_min..rx_max {
             let src_x = (((x - px0) as i64 * bmp.width as i64) / pw as i64)
                 .clamp(0, bmp.width as i64 - 1) as i32;
             let sp = bmp.pixels[row_src + src_x as usize];
@@ -199,6 +210,38 @@ pub fn blit_fit(
         }
     }
     Rect(ox, oy, draw_w, draw_h)
+}
+
+pub fn draw_folder_icon(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    // Crisp mini folder outline
+    c.line(cx - 7, cy - 4, cx - 2, cy - 4, 1.4, col);
+    c.line(cx - 2, cy - 4, cx, cy - 2, 1.4, col);
+    c.line(cx, cy - 2, cx + 7, cy - 2, 1.4, col);
+    c.line(cx + 7, cy - 2, cx + 7, cy + 5, 1.4, col);
+    c.line(cx + 7, cy + 5, cx - 7, cy + 5, 1.4, col);
+    c.line(cx - 7, cy + 5, cx - 7, cy - 4, 1.4, col);
+}
+
+pub fn draw_chevron_down(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    c.line(cx - 4, cy - 2, cx, cy + 2, 1.5, col);
+    c.line(cx, cy + 2, cx + 4, cy - 2, 1.5, col);
+}
+
+pub fn draw_close_circle(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    ring(c, cx, cy, 8, 1.4, col);
+    c.line(cx - 3, cy - 3, cx + 3, cy + 3, 1.4, col);
+    c.line(cx + 3, cy - 3, cx - 3, cy + 3, 1.4, col);
+}
+
+pub fn draw_info_circle(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    ring(c, cx, cy, 8, 1.4, col);
+    c.line(cx, cy - 3, cx, cy - 3, 1.8, col);
+    c.line(cx, cy - 1, cx, cy + 4, 1.5, col);
+}
+
+pub fn draw_zoom_icon(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    ring(c, cx - 1, cy - 1, 5, 1.4, col);
+    c.line(cx + 3, cy + 3, cx + 6, cy + 6, 1.6, col);
 }
 
 pub fn draw_logo(c: &mut Canvas, x: i32, y: i32, text_col: u32) {

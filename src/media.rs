@@ -93,9 +93,14 @@ pub struct MediaItem {
     pub original_size: u64,
     pub width: u32,
     pub height: u32,
+    pub display_width: u32,
+    pub display_height: u32,
     pub duration_secs: f64,
     pub fps: f64,
     pub codec: String,
+    pub extension: String,
+    pub bitrate: u64,
+    pub audio_codec: String,
     pub preview: Option<PreviewBitmap>,
     pub compressed_preview: Option<PreviewBitmap>,
     pub status: ItemStatus,
@@ -162,6 +167,12 @@ pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
 
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
     let mut item = MediaItem {
         id,
         path: path.clone(),
@@ -170,9 +181,14 @@ pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
         original_size,
         width: 0,
         height: 0,
+        display_width: 0,
+        display_height: 0,
         duration_secs: 0.0,
         fps: 0.0,
         codec: String::new(),
+        extension: ext,
+        bitrate: 0,
+        audio_codec: String::new(),
         preview: None,
         compressed_preview: None,
         status: ItemStatus::Idle,
@@ -184,12 +200,10 @@ pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
                 let (w, h) = img.dimensions();
                 item.width = w;
                 item.height = h;
-                item.codec = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("IMG")
-                    .to_string();
-                item.preview = Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+                item.display_width = w;
+                item.display_height = h;
+                item.codec = item.extension.clone();
+                item.preview = Some(PreviewBitmap::from_dynamic_image(&img, 760, 560));
             } else {
                 probe_with_ffprobe(&mut item);
             }
@@ -230,11 +244,22 @@ fn probe_with_ffprobe(item: &mut MediaItem) {
     {
         item.duration_secs = dur;
     }
+    if let Some(br) = val
+        .pointer("/format/bit_rate")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        item.bitrate = br;
+    }
     if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
             let stype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
-            if (item.kind == MediaKind::Video && stype == "video")
-                || (item.kind == MediaKind::Image && stype == "video")
+            if stype == "audio" && item.audio_codec.is_empty() {
+                if let Some(c) = s.get("codec_name").and_then(|v| v.as_str()) {
+                    item.audio_codec = c.to_string();
+                }
+            }
+            if ((item.kind == MediaKind::Video || item.kind == MediaKind::Image) && stype == "video")
                 || (item.kind == MediaKind::Audio && stype == "audio")
             {
                 if let Some(w) = s.get("width").and_then(|v| v.as_u64()) {
@@ -243,6 +268,21 @@ fn probe_with_ffprobe(item: &mut MediaItem) {
                 if let Some(h) = s.get("height").and_then(|v| v.as_u64()) {
                     item.height = h as u32;
                 }
+                // Compute true square-pixel display dimensions from SAR if present
+                let mut sar_num = 1.0f64;
+                let mut sar_den = 1.0f64;
+                if let Some(sar) = s.get("sample_aspect_ratio").and_then(|v| v.as_str()) {
+                    if let Some((a, b)) = sar.split_once(':') {
+                        if let (Ok(n), Ok(d)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                            if n > 0.0 && d > 0.0 {
+                                sar_num = n;
+                                sar_den = d;
+                            }
+                        }
+                    }
+                }
+                item.display_width = ((item.width as f64) * sar_num / sar_den).round() as u32;
+                item.display_height = item.height;
                 if let Some(c) = s.get("codec_name").and_then(|v| v.as_str()) {
                     item.codec = c.to_string();
                 }
@@ -255,13 +295,14 @@ fn probe_with_ffprobe(item: &mut MediaItem) {
                         }
                     }
                 }
-                break;
             }
         }
     }
 }
 
 pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
+    // Convert anamorphic SAR pixels to true square pixels (iw*sar) and preserve aspect ratio!
+    let vf = "scale=trunc(iw*sar/2)*2:ih,setsar=1,scale='min(760,iw)':'min(560,ih)':force_original_aspect_ratio=decrease";
     let out = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -276,7 +317,7 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
             "-frames:v",
             "1",
             "-vf",
-            "scale='min(760,iw)':-2",
+            vf,
             "-f",
             "image2pipe",
             "-vcodec",
@@ -286,7 +327,6 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
-        // Retry at 0.0s for very short clips
         let out2 = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(path)
@@ -294,7 +334,7 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale='min(760,iw)':-2",
+                vf,
                 "-f",
                 "image2pipe",
                 "-vcodec",
@@ -304,10 +344,10 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
             .output()
             .ok()?;
         let img = image::load_from_memory(&out2.stdout).ok()?;
-        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 560));
     }
     let img = image::load_from_memory(&out.stdout).ok()?;
-    Some(PreviewBitmap::from_dynamic_image(&img, 760, 520))
+    Some(PreviewBitmap::from_dynamic_image(&img, 760, 560))
 }
 
 pub fn load_preview_image(path: &Path) -> Option<PreviewBitmap> {
@@ -334,14 +374,16 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_duration(secs: f64) -> String {
-    let total = secs.round().max(0.0) as u64;
+    let total_cs = (secs.max(0.0) * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total = total_cs / 100;
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
     if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
+        format!("{h:02}:{m:02}:{s:02}")
     } else {
-        format!("{m}:{s:02}")
+        format!("{m:02}:{s:02}.{cs:02}")
     }
 }
 

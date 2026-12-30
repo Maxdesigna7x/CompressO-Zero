@@ -7,20 +7,80 @@ use std::sync::{Arc, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresetKind {
+    Standard,
     Tiny,
-    Balanced,
     HighQuality,
     TargetSize,
 }
 
 impl PresetKind {
-    pub const ALL: [Self; 4] = [Self::Tiny, Self::Balanced, Self::HighQuality, Self::TargetSize];
     pub fn label(self) -> &'static str {
         match self {
+            Self::Standard => "Standard",
             Self::Tiny => "Tiny",
-            Self::Balanced => "Balanced",
             Self::HighQuality => "High Quality",
             Self::TargetSize => "Target Size",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Tiny,
+            Self::Tiny => Self::HighQuality,
+            Self::HighQuality => Self::TargetSize,
+            Self::TargetSize => Self::Standard,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransformMode {
+    Rot90,
+    Rot180,
+    Rot270,
+    FlipH,
+    FlipV,
+}
+
+impl TransformMode {
+    pub const ALL: [Self; 5] = [Self::Rot90, Self::Rot180, Self::Rot270, Self::FlipH, Self::FlipV];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rot90 => "90°",
+            Self::Rot180 => "180°",
+            Self::Rot270 => "270°",
+            Self::FlipH => "Flip H",
+            Self::FlipV => "Flip V",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedOption {
+    S05,
+    S075,
+    S10,
+    S15,
+    S20,
+}
+
+impl SpeedOption {
+    pub const ALL: [Self; 5] = [Self::S05, Self::S075, Self::S10, Self::S15, Self::S20];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::S05 => "0.5x",
+            Self::S075 => "0.75x",
+            Self::S10 => "1x",
+            Self::S15 => "1.5x",
+            Self::S20 => "2x",
+        }
+    }
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::S05 => 0.5,
+            Self::S075 => 0.75,
+            Self::S10 => 1.0,
+            Self::S15 => 1.5,
+            Self::S20 => 2.0,
         }
     }
 }
@@ -284,13 +344,26 @@ impl AudioChannels {
 pub struct CompressSettings {
     pub preset: PresetKind,
     // Video
-    pub video_crf: u32, // 18..42 (higher = smaller)
+    pub video_quality_pct: u32, // 0..100 (50% = Standard CRF 26)
+    pub lossless: bool,
+    pub video_crf: u32, // derived 18..42
     pub video_target_mb: u32,
     pub video_format: VideoFormat,
     pub video_codec: VideoCodec,
     pub video_resolution: Resolution,
     pub video_fps: FpsOption,
     pub video_audio: AudioTrackMode,
+    // Collapsible section toggles (matching original CompressO right sidebar!)
+    pub enable_codec: bool,
+    pub enable_hdr_boost: bool,
+    pub enable_resolution: bool,
+    pub enable_transform: bool,
+    pub transform: TransformMode,
+    pub enable_trim: bool,
+    pub trim_start_pct: u32,
+    pub trim_end_pct: u32,
+    pub enable_speed: bool,
+    pub speed: SpeedOption,
     // Image
     pub image_quality: u32, // 10..100 (higher = better)
     pub image_target_kb: u32,
@@ -310,7 +383,9 @@ pub struct CompressSettings {
 impl Default for CompressSettings {
     fn default() -> Self {
         Self {
-            preset: PresetKind::Balanced,
+            preset: PresetKind::Standard,
+            video_quality_pct: 50,
+            lossless: false,
             video_crf: 26,
             video_target_mb: 10,
             video_format: VideoFormat::Mp4,
@@ -318,7 +393,17 @@ impl Default for CompressSettings {
             video_resolution: Resolution::Original,
             video_fps: FpsOption::Original,
             video_audio: AudioTrackMode::Compress128k,
-            image_quality: 75,
+            enable_codec: false,
+            enable_hdr_boost: false,
+            enable_resolution: false,
+            enable_transform: false,
+            transform: TransformMode::Rot90,
+            enable_trim: false,
+            trim_start_pct: 0,
+            trim_end_pct: 100,
+            enable_speed: false,
+            speed: SpeedOption::S15,
+            image_quality: 50,
             image_target_kb: 300,
             image_format: ImageFormat::Webp,
             image_max_width: ImageMaxWidth::Original,
@@ -334,33 +419,45 @@ impl Default for CompressSettings {
 }
 
 impl CompressSettings {
+    pub fn set_video_quality_pct(&mut self, pct: u32) {
+        self.video_quality_pct = pct.clamp(0, 100);
+        // 0% -> CRF 42 (lowest), 50% -> CRF 28, 100% -> CRF 16 (highest)
+        self.video_crf = (42.0 - (self.video_quality_pct as f32 / 100.0) * 26.0).round() as u32;
+    }
+
     pub fn apply_preset(&mut self, preset: PresetKind) {
         self.preset = preset;
         match preset {
-            PresetKind::Tiny => {
+            PresetKind::Standard => {
                 self.use_target_size = false;
-                self.video_crf = 32;
-                self.video_resolution = Resolution::P720;
-                self.video_audio = AudioTrackMode::Compress128k;
-                self.image_quality = 55;
-                self.image_format = ImageFormat::Webp;
-                self.audio_bitrate = AudioBitrate::K64;
-            }
-            PresetKind::Balanced => {
-                self.use_target_size = false;
-                self.video_crf = 26;
+                self.lossless = false;
+                self.set_video_quality_pct(50);
+                self.enable_resolution = false;
                 self.video_resolution = Resolution::Original;
                 self.video_audio = AudioTrackMode::Compress128k;
                 self.image_quality = 75;
                 self.image_format = ImageFormat::Webp;
                 self.audio_bitrate = AudioBitrate::K128;
             }
+            PresetKind::Tiny => {
+                self.use_target_size = false;
+                self.lossless = false;
+                self.set_video_quality_pct(25);
+                self.enable_resolution = true;
+                self.video_resolution = Resolution::P720;
+                self.video_audio = AudioTrackMode::Compress128k;
+                self.image_quality = 50;
+                self.image_format = ImageFormat::Webp;
+                self.audio_bitrate = AudioBitrate::K64;
+            }
             PresetKind::HighQuality => {
                 self.use_target_size = false;
-                self.video_crf = 21;
+                self.lossless = false;
+                self.set_video_quality_pct(80);
+                self.enable_resolution = false;
                 self.video_resolution = Resolution::Original;
                 self.video_audio = AudioTrackMode::Keep;
-                self.image_quality = 88;
+                self.image_quality = 90;
                 self.image_format = ImageFormat::Same;
                 self.audio_bitrate = AudioBitrate::K192;
             }
@@ -518,10 +615,42 @@ fn compress_video(
         args.push("-1".into());
     }
 
+    // Trim
+    if s.enable_trim && item.duration_secs > 1.0 {
+        let start_s = item.duration_secs * (s.trim_start_pct as f64 / 100.0);
+        let end_s = item.duration_secs * (s.trim_end_pct.max(s.trim_start_pct + 5) as f64 / 100.0);
+        if start_s > 0.05 {
+            args.push("-ss".into());
+            args.push(format!("{start_s:.2}"));
+        }
+        if end_s < item.duration_secs - 0.05 {
+            args.push("-to".into());
+            args.push(format!("{end_s:.2}"));
+        }
+    }
+
     // Video filters
     let mut vf = Vec::new();
-    if let Some(mh) = s.video_resolution.max_height() {
-        vf.push(format!("scale=-2:'min({mh},ih)'"));
+    if s.enable_resolution {
+        if let Some(mh) = s.video_resolution.max_height() {
+            vf.push(format!("scale=-2:'min({mh},ih)'"));
+        }
+    }
+    if s.enable_transform {
+        match s.transform {
+            TransformMode::Rot90 => vf.push("transpose=1".into()),
+            TransformMode::Rot180 => vf.push("transpose=1,transpose=1".into()),
+            TransformMode::Rot270 => vf.push("transpose=2".into()),
+            TransformMode::FlipH => vf.push("hflip".into()),
+            TransformMode::FlipV => vf.push("vflip".into()),
+        }
+    }
+    if s.enable_hdr_boost {
+        vf.push("eq=contrast=1.08:saturation=1.12".into());
+    }
+    if s.enable_speed && (s.speed.factor() - 1.0).abs() > 0.01 {
+        let pts = 1.0 / s.speed.factor();
+        vf.push(format!("setpts={pts:.4}*PTS"));
     }
     if let Some(fps) = s.video_fps.value() {
         vf.push(format!("fps={fps}"));
@@ -583,6 +712,16 @@ fn compress_video(
             args.push(format!("{}k", (v_kbps as f64 * 1.25) as u32));
             args.push("-bufsize".into());
             args.push(format!("{}k", v_kbps * 2));
+        } else if s.lossless {
+            if is_nvenc {
+                args.push("-rc".into());
+                args.push("constqp".into());
+                args.push("-qp".into());
+                args.push("0".into());
+            } else {
+                args.push("-crf".into());
+                args.push("0".into());
+            }
         } else if is_nvenc {
             args.push("-rc".into());
             args.push("vbr".into());
