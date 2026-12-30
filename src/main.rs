@@ -1351,7 +1351,8 @@ impl CompressOApp {
                 c.rounded(Rect(scrub_r.0, cy - 3, fw.max(6), 6), 3, PRIMARY);
             }
             circle_f(c, (scrub_r.0 + fw) as f32, cy as f32, 7.0, PRIMARY);
-            self.push_hit(scrub_r, HitAction::PlayerSeek(scrub_r));
+            let hit_scrub = Rect(scrub_r.0 - 8, scrub_r.1, scrub_r.2 + 16, scrub_r.3);
+            self.push_hit(hit_scrub, HitAction::PlayerSeek(scrub_r));
 
             next_y += player_h + 12;
         }
@@ -2264,8 +2265,9 @@ impl App for CompressOApp {
     fn tick(&mut self, u: &mut Ui, now: Instant, _fds: &mut Vec<libc::pollfd>) -> Instant {
         let mut changed = false;
 
-        // Poll decoded video frames from playback thread (zero-allocation buffer recycling!)
-        if let Some(frame) = self.player.poll() {
+        // Poll decoded video frames from playback thread (don't overwrite timeline while user is scrubbing!)
+        let scrubbing = matches!(self.dragging_slider, Some(HitAction::PlayerSeek(_)));
+        if let Some(frame) = self.player.poll(scrubbing) {
             if let Some(item) = self.items.get_mut(self.selected) {
                 if let Some(old) = item.preview.replace(frame) {
                     self.player.recycle(old);

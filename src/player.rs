@@ -139,23 +139,19 @@ impl VideoPlayer {
             }
 
             let fps = 30.0f64;
-            // Apply SAR + auto-rotate first, then scale to exact (dw, dh) in SIMD fast_bilinear!
-            // Output pix_fmt bgra = exact little-endian u32 0xAARRGGBB for zero-engine (ZERO conversion!)
+            // Hybrid frame-accurate seek: fast keyframe jump before -i, exact fine seek after -i!
             let vf = format!(
-                "fps={fps},scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear"
+                "scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear,fps={fps}"
             );
-            let Ok(mut child) = Command::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-threads",
-                    "2",
-                    "-ss",
-                    &ss_str,
-                    "-i",
-                ])
-                .arg(&path)
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+            if start_s > 2.0 {
+                let fast = format!("{:.3}", start_s - 1.5);
+                cmd.args(["-ss", &fast, "-i"]).arg(&path).args(["-ss", "1.500"]);
+            } else {
+                cmd.arg("-i").arg(&path).args(["-ss", &ss_str]);
+            }
+            let Ok(mut child) = cmd
                 .args([
                     "-an",
                     "-vf",
@@ -183,13 +179,16 @@ impl VideoPlayer {
             let pixel_count = (dw as usize) * (dh as usize);
             let frame_bytes = pixel_count * 4;
             let mut raw = vec![0u8; frame_bytes];
-            let t0 = Instant::now();
+            let mut t0 = Instant::now();
             let mut frame_idx = 0u64;
 
             if let Some(mut stdout) = child.stdout.take() {
                 while !stop.load(Ordering::SeqCst) {
                     if stdout.read_exact(&mut raw).is_err() {
                         break;
+                    }
+                    if frame_idx == 0 {
+                        t0 = Instant::now();
                     }
                     let target_t = Duration::from_secs_f64(frame_idx as f64 / fps);
                     let elapsed = t0.elapsed();
@@ -264,14 +263,16 @@ impl VideoPlayer {
         });
     }
 
-    pub fn poll(&mut self) -> Option<PreviewBitmap> {
+    pub fn poll(&mut self, scrubbing: bool) -> Option<PreviewBitmap> {
         let mut latest: Option<PreviewBitmap> = None;
         let mut ended = false;
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     PlayerMsg::Frame { bitmap, pos_secs } => {
-                        self.position_secs = pos_secs;
+                        if !scrubbing {
+                            self.position_secs = pos_secs;
+                        }
                         if let Some(prev) = latest.replace(bitmap) {
                             self.recycle(prev);
                         }

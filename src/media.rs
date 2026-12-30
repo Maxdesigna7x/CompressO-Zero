@@ -343,19 +343,19 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
 }
 
 pub fn extract_video_frame_at(path: &Path, secs: f64) -> Option<PreviewBitmap> {
-    // High-resolution SAR-corrected square-pixel extraction (up to 1440x1080) with Lanczos scaling
+    // High-resolution SAR-corrected square-pixel extraction with hybrid frame-accurate seek!
     let vf = "scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1,scale='min(1440,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:flags=lanczos";
-    let ss = format!("{:.3}", secs.max(0.0));
-    let out = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &ss,
-            "-i",
-        ])
-        .arg(path)
+    let target = secs.max(0.0);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if target > 2.0 {
+        let fast = format!("{:.3}", target - 1.5);
+        cmd.args(["-ss", &fast, "-i"]).arg(path).args(["-ss", "1.500"]);
+    } else {
+        let exact = format!("{:.3}", target);
+        cmd.arg("-i").arg(path).args(["-ss", &exact]);
+    }
+    let out = cmd
         .args([
             "-frames:v",
             "1",
