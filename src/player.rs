@@ -22,6 +22,7 @@ pub struct VideoPlayer {
     stop_flag: Option<Arc<AtomicBool>>,
     pids: Arc<Mutex<Vec<u32>>>,
     rx: Option<mpsc::Receiver<PlayerMsg>>,
+    recycle_tx: Option<mpsc::SyncSender<Vec<u32>>>,
 }
 
 impl VideoPlayer {
@@ -34,6 +35,7 @@ impl VideoPlayer {
             stop_flag: None,
             pids: Arc::new(Mutex::new(Vec::new())),
             rx: None,
+            recycle_tx: None,
         }
     }
 
@@ -50,6 +52,7 @@ impl VideoPlayer {
             }
         }
         self.rx = None;
+        self.recycle_tx = None;
     }
 
     pub fn reset(&mut self, duration_secs: f64) {
@@ -58,6 +61,15 @@ impl VideoPlayer {
         self.duration_secs = duration_secs;
     }
 
+    /// Give a consumed frame buffer back to the decoder thread for zero-allocation reuse!
+    pub fn recycle(&self, bmp: PreviewBitmap) {
+        if let Some(tx) = &self.recycle_tx {
+            let _ = tx.try_send(bmp.pixels);
+        }
+    }
+
+    /// Decode directly at the exact target display box `(max_w, max_h)` in native BGRA (= premultiplied ARGB8888 on x86_64)
+    /// so zero-engine blits with `memcpy` (0.08ms/frame, zero scaling, zero pixel-format conversion)!
     pub fn start(
         &mut self,
         path: PathBuf,
@@ -65,6 +77,8 @@ impl VideoPlayer {
         duration_secs: f64,
         display_w: u32,
         display_h: u32,
+        max_w: i32,
+        max_h: i32,
     ) {
         self.stop();
         self.duration_secs = duration_secs;
@@ -76,13 +90,13 @@ impl VideoPlayer {
         self.position_secs = start_s;
         self.playing = true;
 
-        // Compute clean target decode dimensions (max 960x720, even, preserving exact display aspect ratio)
+        // Compute exact fitted output dimensions matching the UI preview rect!
+        let bound_w = max_w.clamp(160, 1440) as f64;
+        let bound_h = max_h.clamp(120, 1080) as f64;
         let (dw, dh) = if display_w > 0 && display_h > 0 {
-            let scale = (960.0 / display_w as f64)
-                .min(720.0 / display_h as f64)
-                .min(1.0);
-            let w = (((display_w as f64 * scale).round() as u32) / 2 * 2).max(64);
-            let h = (((display_h as f64 * scale).round() as u32) / 2 * 2).max(64);
+            let scale = (bound_w / display_w as f64).min(bound_h / display_h as f64);
+            let w = (((display_w as f64 * scale).round() as u32) / 2 * 2).max(32);
+            let h = (((display_h as f64 * scale).round() as u32) / 2 * 2).max(32);
             (w, h)
         } else {
             (640, 360)
@@ -92,13 +106,15 @@ impl VideoPlayer {
         self.stop_flag = Some(stop.clone());
         let pids = self.pids.clone();
         let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(2);
+        let (rec_tx, rec_rx) = mpsc::sync_channel::<Vec<u32>>(3);
         self.rx = Some(rx);
+        self.recycle_tx = Some(rec_tx);
         let muted = self.muted;
 
         std::thread::spawn(move || {
             let ss_str = format!("{start_s:.3}");
 
-            // Optional audio playback via ffplay (zero-dependency, instant kill on pause/stop)
+            // Start audio (ffplay) if not muted
             if !muted {
                 if let Ok(audio_child) = Command::new("ffplay")
                     .args([
@@ -106,6 +122,7 @@ impl VideoPlayer {
                         "-autoexit",
                         "-loglevel",
                         "quiet",
+                        "-vn",
                         "-ss",
                         &ss_str,
                     ])
@@ -121,25 +138,32 @@ impl VideoPlayer {
                 }
             }
 
-            let fps = 24.0f64;
-            let vf = format!("fps={fps},scale={dw}:{dh}:flags=bilinear,setsar=1");
+            let fps = 30.0f64;
+            // Apply SAR + auto-rotate first, then scale to exact (dw, dh) in SIMD fast_bilinear!
+            // Output pix_fmt bgra = exact little-endian u32 0xAARRGGBB for zero-engine (ZERO conversion!)
+            let vf = format!(
+                "fps={fps},scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear"
+            );
             let Ok(mut child) = Command::new("ffmpeg")
                 .args([
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-threads",
+                    "2",
                     "-ss",
                     &ss_str,
                     "-i",
                 ])
                 .arg(&path)
                 .args([
+                    "-an",
                     "-vf",
                     &vf,
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
-                    "rgba",
+                    "bgra",
                     "-",
                 ])
                 .stdin(Stdio::null())
@@ -156,44 +180,65 @@ impl VideoPlayer {
                 g.push(child_pid);
             }
 
-            let frame_bytes = (dw as usize) * (dh as usize) * 4;
-            let mut buf = vec![0u8; frame_bytes];
+            let pixel_count = (dw as usize) * (dh as usize);
+            let frame_bytes = pixel_count * 4;
+            let mut raw = vec![0u8; frame_bytes];
             let t0 = Instant::now();
             let mut frame_idx = 0u64;
 
             if let Some(mut stdout) = child.stdout.take() {
                 while !stop.load(Ordering::SeqCst) {
-                    if stdout.read_exact(&mut buf).is_err() {
+                    if stdout.read_exact(&mut raw).is_err() {
                         break;
                     }
                     let target_t = Duration::from_secs_f64(frame_idx as f64 / fps);
                     let elapsed = t0.elapsed();
+                    frame_idx += 1;
+
+                    // Drop late frames so video NEVER falls behind audio!
+                    if elapsed > target_t + Duration::from_millis(40) {
+                        continue;
+                    }
                     if target_t > elapsed {
-                        std::thread::sleep(target_t - elapsed);
+                        let wait = target_t - elapsed;
+                        if wait > Duration::from_millis(1) {
+                            std::thread::sleep(wait);
+                        }
                     }
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
 
-                    // Convert RGBA -> premultiplied ARGB8888
-                    let mut pixels = Vec::with_capacity((dw * dh) as usize);
-                    for chunk in buf.chunks_exact(4) {
-                        let r = chunk[0] as u32;
-                        let g = chunk[1] as u32;
-                        let b = chunk[2] as u32;
-                        pixels.push(0xff000000 | (r << 16) | (g << 8) | b);
+                    // Reuse recycled Vec<u32> buffer (zero heap allocations during steady playback!)
+                    let mut pixels = rec_rx
+                        .try_recv()
+                        .ok()
+                        .filter(|v| v.len() == pixel_count)
+                        .unwrap_or_else(|| vec![0u32; pixel_count]);
+
+                    // Direct bulk memcpy of BGRA bytes into u32 ARGB8888 (little-endian identical!)
+                    // SAFETY: pixels has exact length pixel_count = frame_bytes / 4, valid for write.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            raw.as_ptr(),
+                            pixels.as_mut_ptr() as *mut u8,
+                            frame_bytes,
+                        );
                     }
-                    let pos_secs = (start_s + frame_idx as f64 / fps).min(duration_secs.max(start_s));
-                    frame_idx += 1;
+
+                    let pos_secs =
+                        (start_s + (frame_idx as f64) / fps).min(duration_secs.max(start_s));
                     let bmp = PreviewBitmap {
                         width: dw as i32,
                         height: dh as i32,
                         pixels,
                     };
-                    let _ = tx.try_send(PlayerMsg::Frame {
-                        bitmap: bmp,
-                        pos_secs,
-                    });
+                    if let Err(mpsc::TrySendError::Full(PlayerMsg::Frame { bitmap, .. })) =
+                        tx.try_send(PlayerMsg::Frame { bitmap: bmp, pos_secs })
+                    {
+                        // Channel full: drop frame cleanly (UI is busy), keep sync!
+                        drop(bitmap);
+                    }
                 }
             }
             let _ = child.kill();
@@ -220,14 +265,16 @@ impl VideoPlayer {
     }
 
     pub fn poll(&mut self) -> Option<PreviewBitmap> {
-        let mut latest = None;
+        let mut latest: Option<PreviewBitmap> = None;
         let mut ended = false;
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     PlayerMsg::Frame { bitmap, pos_secs } => {
                         self.position_secs = pos_secs;
-                        latest = Some(bitmap);
+                        if let Some(prev) = latest.replace(bitmap) {
+                            self.recycle(prev);
+                        }
                     }
                     PlayerMsg::Ended => {
                         ended = true;

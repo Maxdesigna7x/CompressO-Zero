@@ -211,6 +211,13 @@ pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
         MediaKind::Video => {
             probe_with_ffprobe(&mut item);
             item.preview = extract_video_thumbnail(&path);
+            // Ground-truth display aspect ratio from ffmpeg's auto-rotated + SAR-corrected frame!
+            if let Some(bmp) = &item.preview {
+                if bmp.width > 0 && bmp.height > 0 {
+                    item.display_width = bmp.width as u32;
+                    item.display_height = bmp.height as u32;
+                }
+            }
         }
         MediaKind::Audio => {
             probe_with_ffprobe(&mut item);
@@ -268,21 +275,52 @@ fn probe_with_ffprobe(item: &mut MediaItem) {
                 if let Some(h) = s.get("height").and_then(|v| v.as_u64()) {
                     item.height = h as u32;
                 }
-                // Compute true square-pixel display dimensions from SAR if present
-                let mut sar_num = 1.0f64;
-                let mut sar_den = 1.0f64;
-                if let Some(sar) = s.get("sample_aspect_ratio").and_then(|v| v.as_str()) {
-                    if let Some((a, b)) = sar.split_once(':') {
+                // Compute true square-pixel display dimensions from DAR, SAR, and rotation metadata
+                let mut dw = item.width as f64;
+                let mut dh = item.height as f64;
+                let mut got_dar = false;
+                if let Some(dar) = s.get("display_aspect_ratio").and_then(|v| v.as_str()) {
+                    if let Some((a, b)) = dar.split_once(':') {
                         if let (Ok(n), Ok(d)) = (a.parse::<f64>(), b.parse::<f64>()) {
                             if n > 0.0 && d > 0.0 {
-                                sar_num = n;
-                                sar_den = d;
+                                dw = dh * (n / d);
+                                got_dar = true;
                             }
                         }
                     }
                 }
-                item.display_width = ((item.width as f64) * sar_num / sar_den).round() as u32;
-                item.display_height = item.height;
+                if !got_dar {
+                    if let Some(sar) = s.get("sample_aspect_ratio").and_then(|v| v.as_str()) {
+                        if let Some((a, b)) = sar.split_once(':') {
+                            if let (Ok(n), Ok(d)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                                if n > 0.0 && d > 0.0 {
+                                    dw = (item.width as f64) * n / d;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Check rotation in tags or side_data_list
+                let mut rot = s
+                    .pointer("/tags/rotate")
+                    .and_then(|v| v.as_str())
+                    .and_then(|r| r.parse::<i32>().ok())
+                    .unwrap_or(0);
+                if rot == 0 {
+                    if let Some(sd) = s.get("side_data_list").and_then(|v| v.as_array()) {
+                        for entry in sd {
+                            if let Some(r) = entry.get("rotation").and_then(|v| v.as_i64()) {
+                                rot = r as i32;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if rot.abs() % 180 == 90 {
+                    std::mem::swap(&mut dw, &mut dh);
+                }
+                item.display_width = dw.round().max(1.0) as u32;
+                item.display_height = dh.round().max(1.0) as u32;
                 if let Some(c) = s.get("codec_name").and_then(|v| v.as_str()) {
                     item.codec = c.to_string();
                 }
