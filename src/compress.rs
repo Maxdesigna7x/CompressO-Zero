@@ -137,29 +137,32 @@ impl VideoCodec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Original,
-    P1080,
-    P720,
+pub enum ResolutionPreset {
     P480,
+    P720,
+    P1080,
+    K2,
+    K4,
 }
 
-impl Resolution {
-    pub const ALL: [Self; 4] = [Self::Original, Self::P1080, Self::P720, Self::P480];
+impl ResolutionPreset {
+    pub const ALL: [Self; 5] = [Self::P480, Self::P720, Self::P1080, Self::K2, Self::K4];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Original => "Original",
-            Self::P1080 => "1080p",
-            Self::P720 => "720p",
             Self::P480 => "480p",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::K2 => "2k",
+            Self::K4 => "4k",
         }
     }
-    pub fn max_height(self) -> Option<u32> {
+    pub fn height(self) -> u32 {
         match self {
-            Self::Original => None,
-            Self::P1080 => Some(1080),
-            Self::P720 => Some(720),
-            Self::P480 => Some(480),
+            Self::P480 => 480,
+            Self::P720 => 720,
+            Self::P1080 => 1080,
+            Self::K2 => 1440,
+            Self::K4 => 2160,
         }
     }
 }
@@ -350,7 +353,8 @@ pub struct CompressSettings {
     pub video_target_mb: u32,
     pub video_format: VideoFormat,
     pub video_codec: VideoCodec,
-    pub video_resolution: Resolution,
+    pub custom_width: u32,
+    pub custom_height: u32,
     pub video_fps: FpsOption,
     pub video_audio: AudioTrackMode,
     // Collapsible section toggles (matching original CompressO right sidebar!)
@@ -390,7 +394,8 @@ impl Default for CompressSettings {
             video_target_mb: 10,
             video_format: VideoFormat::Mp4,
             video_codec: VideoCodec::H264,
-            video_resolution: Resolution::Original,
+            custom_width: 1280,
+            custom_height: 720,
             video_fps: FpsOption::Original,
             video_audio: AudioTrackMode::Compress128k,
             enable_codec: false,
@@ -433,7 +438,6 @@ impl CompressSettings {
                 self.lossless = false;
                 self.set_video_quality_pct(50);
                 self.enable_resolution = false;
-                self.video_resolution = Resolution::Original;
                 self.video_audio = AudioTrackMode::Compress128k;
                 self.image_quality = 75;
                 self.image_format = ImageFormat::Webp;
@@ -444,7 +448,6 @@ impl CompressSettings {
                 self.lossless = false;
                 self.set_video_quality_pct(25);
                 self.enable_resolution = true;
-                self.video_resolution = Resolution::P720;
                 self.video_audio = AudioTrackMode::Compress128k;
                 self.image_quality = 50;
                 self.image_format = ImageFormat::Webp;
@@ -455,7 +458,6 @@ impl CompressSettings {
                 self.lossless = false;
                 self.set_video_quality_pct(80);
                 self.enable_resolution = false;
-                self.video_resolution = Resolution::Original;
                 self.video_audio = AudioTrackMode::Keep;
                 self.image_quality = 90;
                 self.image_format = ImageFormat::Same;
@@ -631,10 +633,10 @@ fn compress_video(
 
     // Video filters
     let mut vf = Vec::new();
-    if s.enable_resolution {
-        if let Some(mh) = s.video_resolution.max_height() {
-            vf.push(format!("scale=-2:'min({mh},ih)'"));
-        }
+    if s.enable_resolution && s.custom_width >= 16 && s.custom_height >= 16 {
+        let ew = (s.custom_width / 2) * 2;
+        let eh = (s.custom_height / 2) * 2;
+        vf.push(format!("scale={ew}:{eh},setsar=1"));
     }
     if s.enable_transform {
         match s.transform {
@@ -867,6 +869,12 @@ fn compress_image(
         speed: "encoding...".into(),
     });
 
+    let custom_dims = if s.enable_resolution && s.custom_width >= 16 && s.custom_height >= 16 {
+        Some((s.custom_width, s.custom_height))
+    } else {
+        None
+    };
+
     if s.use_target_size && target_ext != "png" {
         let target_bytes = (s.image_target_kb as u64) * 1024;
         let mut lo = 12u32;
@@ -877,7 +885,7 @@ fn compress_image(
                 return Err("Cancelled".into());
             }
             let mid = (lo + hi) / 2;
-            encode_image_once(&item.path, &out, &target_ext, mid, s.image_max_width.pixels())?;
+            encode_image_once(&item.path, &out, &target_ext, mid, s.image_max_width.pixels(), custom_dims)?;
             let sz = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX);
             if sz <= target_bytes {
                 best_q = mid;
@@ -894,7 +902,7 @@ fn compress_image(
                 break;
             }
         }
-        encode_image_once(&item.path, &out, &target_ext, best_q, s.image_max_width.pixels())?;
+        encode_image_once(&item.path, &out, &target_ext, best_q, s.image_max_width.pixels(), custom_dims)?;
         return Ok(out);
     }
 
@@ -904,6 +912,7 @@ fn compress_image(
         &target_ext,
         s.image_quality,
         s.image_max_width.pixels(),
+        custom_dims,
     )?;
     let _ = tx.send(WorkerEvent::Progress {
         id: item.id,
@@ -919,25 +928,21 @@ fn encode_image_once(
     ext: &str,
     quality: u32,
     max_width: Option<u32>,
+    custom_dims: Option<(u32, u32)>,
 ) -> Result<(), String> {
-    // Use ffmpeg for webp/avif/png/jpg so we get libwebp, libaom/svtav1, and fast scaling with zero extra deps.
-    if ext == "avif" && which_exists("avifenc") {
-        // Resize first if needed via ffmpeg, otherwise avifenc directly
+    if ext == "avif" && which_exists("avifenc") && max_width.is_none() && custom_dims.is_none() {
         let mut cmd = Command::new("avifenc");
         let q = quality.clamp(1, 100);
         cmd.args(["-q", &q.to_string(), "-s", "6"])
             .arg(input)
             .arg(output);
-        if max_width.is_none() {
-            let status = cmd.output().map_err(|e| e.to_string())?;
-            if status.status.success() {
-                return Ok(());
-            }
+        let status = cmd.output().map_err(|e| e.to_string())?;
+        if status.status.success() {
+            return Ok(());
         }
     }
 
-    // Native Rust fast path for JPEG (when no AVIF/WebP lossy) or ffmpeg for WebP/AVIF/PNG
-    if (ext == "jpg" || ext == "jpeg") && max_width.is_none() {
+    if (ext == "jpg" || ext == "jpeg") && max_width.is_none() && custom_dims.is_none() {
         if let Ok(img) = image::open(input) {
             let rgb = img.to_rgb8();
             let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
@@ -958,7 +963,10 @@ fn encode_image_once(
         "-map_metadata".into(),
         "-1".into(),
     ];
-    if let Some(mw) = max_width {
+    if let Some((cw, ch)) = custom_dims {
+        args.push("-vf".into());
+        args.push(format!("scale={cw}:{ch}"));
+    } else if let Some(mw) = max_width {
         args.push("-vf".into());
         args.push(format!("scale='min({mw},iw)':-2"));
     }

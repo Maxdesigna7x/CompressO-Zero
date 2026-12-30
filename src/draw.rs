@@ -244,15 +244,32 @@ pub fn draw_zoom_icon(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
     c.line(cx + 3, cy + 3, cx + 6, cy + 6, 1.6, col);
 }
 
-pub fn draw_logo(c: &mut Canvas, x: i32, y: i32, text_col: u32) {
-    // Signature CompressO emblem: crisp orange ring + inward compression chevrons
-    ring(c, x + 13, y + 14, 10, 2.5, PRIMARY);
-    c.line(x + 7, y + 14, x + 11, y + 14, 2.0, PRIMARY);
-    c.line(x + 15, y + 14, x + 19, y + 14, 2.0, PRIMARY);
-    c.left(Rect(x + 30, y, 102, 28), "Compress", 217, text_col);
+pub fn draw_logo(c: &mut Canvas, x: i32, y: i32, text_col: u32, icon: Option<&PreviewBitmap>) {
+    if let Some(bmp) = icon {
+        let _ = blit_fit_rounded(c, Rect(x, y + 1, 26, 26), bmp, 6, None, None);
+    } else {
+        ring(c, x + 13, y + 14, 10, 2.5, PRIMARY);
+    }
+    c.left(Rect(x + 33, y, 102, 28), "Compress", 217, text_col);
     let w = c.width("Compress", 217);
-    c.left(Rect(x + 30 + w, y, 22, 28), "O", 218, PRIMARY);
-    c.left(Rect(x + 30 + w + 18, y + 1, 50, 28), "Zero", 113, SECONDARY);
+    c.left(Rect(x + 33 + w, y, 22, 28), "O", 218, PRIMARY);
+    c.left(Rect(x + 33 + w + 18, y + 1, 50, 28), "Zero", 113, SECONDARY);
+}
+
+pub fn draw_reset_icon(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    ring(c, cx, cy, 6, 1.4, col);
+    // Tiny arrow head on top-left
+    c.line(cx - 7, cy - 3, cx - 4, cy - 6, 1.4, col);
+    c.line(cx - 7, cy - 3, cx - 3, cy - 2, 1.4, col);
+}
+
+pub fn draw_updown_chevrons(c: &mut Canvas, cx: i32, cy: i32, col: u32) {
+    // Up chevron
+    c.line(cx - 3, cy - 3, cx, cy - 6, 1.3, col);
+    c.line(cx, cy - 6, cx + 3, cy - 3, 1.3, col);
+    // Down chevron
+    c.line(cx - 3, cy + 3, cx, cy + 6, 1.3, col);
+    c.line(cx, cy + 6, cx + 3, cy + 3, 1.3, col);
 }
 
 pub fn draw_drop_icon(c: &mut Canvas, cx: i32, cy: i32, col: u32) {

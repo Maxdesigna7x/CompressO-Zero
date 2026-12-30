@@ -5,7 +5,7 @@ mod media;
 
 use compress::{
     AudioBitrate, AudioChannels, AudioFormat, AudioTrackMode, CancelHandle, CompressSettings,
-    FpsOption, ImageFormat, ImageMaxWidth, Resolution, SpeedOption, TransformMode,
+    FpsOption, ImageFormat, ImageMaxWidth, ResolutionPreset, SpeedOption, TransformMode,
     VideoCodec, VideoFormat, WorkerEvent, spawn_batch,
 };
 use config::{
@@ -15,12 +15,15 @@ use config::{
 use draw::{
     DANGER, PRIMARY, PRIMARY_HOVER, Palette, SUCCESS, blit_fit_rounded, circle, dashed_rect,
     dim_overlay, draw_chevron_down, draw_close_circle, draw_curved_arrow, draw_drop_icon,
-    draw_folder_icon, draw_info_circle, draw_logo, draw_zoom_icon, rounded_border,
+    draw_folder_icon, draw_info_circle, draw_logo, draw_reset_icon, draw_updown_chevrons,
+    draw_zoom_icon, rounded_border,
 };
 use media::{
-    HwEncoders, ItemStatus, MediaItem, MediaKind, format_bytes, format_duration, parse_drop_uris,
-    probe_media,
+    HwEncoders, ItemStatus, MediaItem, MediaKind, PreviewBitmap, format_bytes, format_duration,
+    parse_drop_uris, probe_media,
 };
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-48.png");
 use randy_wayland::{
     Action, App, Input, Options, Ui,
     paint::{Canvas, Rect},
@@ -54,6 +57,13 @@ enum SettingsTab {
     Primary, // Video or Image or Audio
     Audio,   // Audio tab when editing Video
     Others,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResFocus {
+    None,
+    Width,
+    Height,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +103,12 @@ enum HitAction {
     // Options inside sections
     SetVideoFormat(VideoFormat),
     SetVideoCodec(VideoCodec),
-    SetResolution(Resolution),
+    SetResolutionPreset(ResolutionPreset),
+    FocusResWidth,
+    FocusResHeight,
+    StepResWidth(i32),
+    StepResHeight(i32),
+    ResetResolution,
     SetTransform(TransformMode),
     SetSpeed(SpeedOption),
     SetTrimPreset(u32, u32),
@@ -139,6 +154,10 @@ struct CompressOApp {
     filter: BatchFilter,
     settings_tab: SettingsTab,
     enable_fps_section: bool,
+    res_focus: ResFocus,
+    width_input: String,
+    height_input: String,
+    app_icon: Option<PreviewBitmap>,
     modal: Modal,
     next_id: u64,
     is_compressing: bool,
@@ -173,6 +192,10 @@ impl CompressOApp {
             let _ = tx_hw.send(BgMsg::HwDetected(hw));
         });
 
+        let app_icon = image::load_from_memory(APP_ICON_PNG)
+            .ok()
+            .map(|im| PreviewBitmap::from_dynamic_image(&im, 48, 48));
+
         let mut app = Self {
             cfg,
             history,
@@ -183,6 +206,10 @@ impl CompressOApp {
             filter: BatchFilter::All,
             settings_tab: SettingsTab::Primary,
             enable_fps_section: false,
+            res_focus: ResFocus::None,
+            width_input: "1280".into(),
+            height_input: "720".into(),
+            app_icon,
             modal: Modal::None,
             next_id: 1,
             is_compressing: false,
@@ -408,6 +435,61 @@ impl CompressOApp {
             .unwrap_or(MediaKind::Video)
     }
 
+    fn active_aspect_ratio(&self) -> f64 {
+        if let Some(item) = self.items.get(self.selected) {
+            if item.display_width > 0 && item.display_height > 0 {
+                return item.display_width as f64 / item.display_height as f64;
+            }
+            if item.width > 0 && item.height > 0 {
+                return item.width as f64 / item.height as f64;
+            }
+        }
+        16.0 / 9.0
+    }
+
+    fn round_even(v: f64) -> u32 {
+        let n = v.round().clamp(16.0, 15360.0) as u32;
+        ((n + 1) / 2) * 2
+    }
+
+    fn sync_resolution_from_media(&mut self) {
+        if let Some(item) = self.items.get(self.selected) {
+            let (w, h) = if item.display_width > 0 && item.display_height > 0 {
+                (item.display_width, item.display_height)
+            } else if item.width > 0 && item.height > 0 {
+                (item.width, item.height)
+            } else {
+                (1280, 720)
+            };
+            self.settings.custom_width = w;
+            self.settings.custom_height = h;
+            self.width_input = w.to_string();
+            self.height_input = h.to_string();
+        }
+    }
+
+    fn set_width_and_sync(&mut self, w: u32, update_width_text: bool) {
+        let w = w.clamp(16, 15360);
+        let h = Self::round_even(w as f64 / self.active_aspect_ratio());
+        self.settings.custom_width = w;
+        self.settings.custom_height = h;
+        if update_width_text {
+            self.width_input = w.to_string();
+        }
+        self.height_input = h.to_string();
+    }
+
+    fn set_height_and_sync(&mut self, h: u32, update_height_text: bool) {
+        let h = h.clamp(16, 15360);
+        let w = Self::round_even(h as f64 * self.active_aspect_ratio());
+        self.settings.custom_width = w;
+        self.settings.custom_height = h;
+        self.width_input = w.to_string();
+        if update_height_text {
+            self.height_input = h.to_string();
+        }
+    }
+
     fn filtered_indices(&self) -> Vec<usize> {
         self.items
             .iter()
@@ -508,6 +590,8 @@ impl CompressOApp {
                 if idx < self.items.len() {
                     self.selected = idx;
                     self.settings_tab = SettingsTab::Primary;
+                    self.res_focus = ResFocus::None;
+                    self.sync_resolution_from_media();
                 }
             }
             HitAction::RemoveItem(idx) => {
@@ -544,10 +628,10 @@ impl CompressOApp {
             }
             HitAction::ToggleSectionResolution => {
                 self.settings.enable_resolution = !self.settings.enable_resolution;
-                if self.settings.enable_resolution
-                    && self.settings.video_resolution == Resolution::Original
-                {
-                    self.settings.video_resolution = Resolution::P720;
+                if self.settings.enable_resolution {
+                    self.sync_resolution_from_media();
+                } else {
+                    self.res_focus = ResFocus::None;
                 }
             }
             HitAction::ToggleSectionTransform => {
@@ -567,7 +651,28 @@ impl CompressOApp {
             }
             HitAction::SetVideoFormat(v) => self.settings.video_format = v,
             HitAction::SetVideoCodec(v) => self.settings.video_codec = v,
-            HitAction::SetResolution(v) => self.settings.video_resolution = v,
+            HitAction::SetResolutionPreset(p) => {
+                self.res_focus = ResFocus::None;
+                self.set_height_and_sync(p.height(), true);
+            }
+            HitAction::FocusResWidth => {
+                self.res_focus = ResFocus::Width;
+            }
+            HitAction::FocusResHeight => {
+                self.res_focus = ResFocus::Height;
+            }
+            HitAction::StepResWidth(delta) => {
+                let next = (self.settings.custom_width as i32 + delta).max(16) as u32;
+                self.set_width_and_sync(next, true);
+            }
+            HitAction::StepResHeight(delta) => {
+                let next = (self.settings.custom_height as i32 + delta).max(16) as u32;
+                self.set_height_and_sync(next, true);
+            }
+            HitAction::ResetResolution => {
+                self.res_focus = ResFocus::None;
+                self.sync_resolution_from_media();
+            }
             HitAction::SetTransform(v) => self.settings.transform = v,
             HitAction::SetSpeed(v) => self.settings.speed = v,
             HitAction::SetTrimPreset(a, b) => {
@@ -707,10 +812,7 @@ impl CompressOApp {
     }
 
     fn draw_titlebar(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette) {
-        let bar = Rect(0, 0, u.width, TITLEBAR_H);
-        c.rect(bar, pal.bg);
-
-        draw_logo(c, 16, 6, pal.text);
+        draw_logo(c, 16, 6, pal.text, self.app_icon.as_ref());
 
         let mut rx = u.width - 14;
         let btn_y = 6;
@@ -1334,19 +1436,69 @@ impl CompressOApp {
                     if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
                     cy += 8;
 
-                    // 3. Resolution
+                    // 3. Resolution (with Custom Width/Height synced by aspect ratio + 480p..4k presets + Reset!)
                     if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Resolution", self.settings.enable_resolution, HitAction::ToggleSectionResolution);
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 34), "Resolution", self.settings.enable_resolution, HitAction::ToggleSectionResolution);
+                        if self.settings.enable_resolution {
+                            let rst_r = Rect(x + w - 28, cy + 3, 28, 28);
+                            let hov = rst_r.has(u.cursor.0, u.cursor.1);
+                            draw_reset_icon(c, rst_r.0 + 14, rst_r.1 + 14, if hov { pal.text } else { pal.muted });
+                            self.push_hit(rst_r, HitAction::ResetResolution);
+                        }
                     }
                     cy += 38;
                     if self.settings.enable_resolution {
-                        if cy >= content_top && cy + 34 <= content_bottom {
-                            let cw = (w - 18) / 4;
-                            for (i, res) in Resolution::ALL.iter().enumerate() {
-                                self.draw_pill(c, u, pal, Rect(x + i as i32 * (cw + 6), cy, cw, 28), res.label(), self.settings.video_resolution == *res, HitAction::SetResolution(*res));
+                        if cy >= content_top - 10 && cy + 96 <= content_bottom {
+                            let half = (w - 12) / 2;
+                            // Width label & input
+                            c.left(Rect(x, cy, half, 16), "Width", 111, pal.dim);
+                            c.left(Rect(x + half + 12, cy, half, 16), "Height", 111, pal.dim);
+
+                            let wr = Rect(x, cy + 20, half, 34);
+                            let hr = Rect(x + half + 12, cy + 20, half, 34);
+
+                            let w_border = if self.res_focus == ResFocus::Width { PRIMARY } else { pal.border };
+                            rounded_border(c, wr, 8, 0x0b0b0e, w_border, 1);
+                            let w_txt = if self.res_focus == ResFocus::Width {
+                                format!("{}|", self.width_input)
+                            } else {
+                                self.width_input.clone()
+                            };
+                            c.left(Rect(wr.0 + 12, wr.1, wr.2 - 34, wr.3), &w_txt, 213, pal.text);
+                            draw_updown_chevrons(c, wr.0 + wr.2 - 14, wr.1 + 17, pal.dim);
+                            self.push_hit(Rect(wr.0, wr.1, wr.2 - 24, wr.3), HitAction::FocusResWidth);
+                            self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1, 24, wr.3 / 2), HitAction::StepResWidth(16));
+                            self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1 + wr.3 / 2, 24, wr.3 / 2), HitAction::StepResWidth(-16));
+
+                            let h_border = if self.res_focus == ResFocus::Height { PRIMARY } else { pal.border };
+                            rounded_border(c, hr, 8, 0x0b0b0e, h_border, 1);
+                            let h_txt = if self.res_focus == ResFocus::Height {
+                                format!("{}|", self.height_input)
+                            } else {
+                                self.height_input.clone()
+                            };
+                            c.left(Rect(hr.0 + 12, hr.1, hr.2 - 34, hr.3), &h_txt, 213, pal.text);
+                            draw_updown_chevrons(c, hr.0 + hr.2 - 14, hr.1 + 17, pal.dim);
+                            self.push_hit(Rect(hr.0, hr.1, hr.2 - 24, hr.3), HitAction::FocusResHeight);
+                            self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1, 24, hr.3 / 2), HitAction::StepResHeight(16));
+                            self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1 + hr.3 / 2, 24, hr.3 / 2), HitAction::StepResHeight(-16));
+
+                            // Presets: 480p 720p 1080p 2k 4k
+                            let pw = (w - 24) / 5;
+                            for (i, p) in ResolutionPreset::ALL.iter().enumerate() {
+                                let active = self.settings.custom_height == p.height();
+                                self.draw_pill(
+                                    c,
+                                    u,
+                                    pal,
+                                    Rect(x + i as i32 * (pw + 6), cy + 62, pw, 28),
+                                    p.label(),
+                                    active,
+                                    HitAction::SetResolutionPreset(*p),
+                                );
                             }
                         }
-                        cy += 36;
+                        cy += 98;
                     }
                     if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
                     cy += 8;
@@ -1443,12 +1595,44 @@ impl CompressOApp {
                     }
                     cy += 44;
 
-                    c.left(Rect(x, cy, w, 18), "Max Width", 112, pal.dim);
-                    cy += 22;
-                    for (i, mw) in ImageMaxWidth::ALL.iter().enumerate() {
-                        self.draw_pill(c, u, pal, Rect(x + i as i32 * (fw + 6), cy, fw, 30), mw.label(), self.settings.image_max_width == *mw, HitAction::SetImageMaxWidth(*mw));
+                    // Custom Resolution for Images too (synced by aspect ratio!)
+                    self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 34), "Resolution", self.settings.enable_resolution, HitAction::ToggleSectionResolution);
+                    if self.settings.enable_resolution {
+                        let rst_r = Rect(x + w - 28, cy + 3, 28, 28);
+                        let hov = rst_r.has(u.cursor.0, u.cursor.1);
+                        draw_reset_icon(c, rst_r.0 + 14, rst_r.1 + 14, if hov { pal.text } else { pal.muted });
+                        self.push_hit(rst_r, HitAction::ResetResolution);
                     }
-                    cy += 42;
+                    cy += 38;
+                    if self.settings.enable_resolution {
+                        let half = (w - 12) / 2;
+                        c.left(Rect(x, cy, half, 16), "Width", 111, pal.dim);
+                        c.left(Rect(x + half + 12, cy, half, 16), "Height", 111, pal.dim);
+                        let wr = Rect(x, cy + 20, half, 34);
+                        let hr = Rect(x + half + 12, cy + 20, half, 34);
+                        rounded_border(c, wr, 8, 0x0b0b0e, if self.res_focus == ResFocus::Width { PRIMARY } else { pal.border }, 1);
+                        let w_txt = if self.res_focus == ResFocus::Width { format!("{}|", self.width_input) } else { self.width_input.clone() };
+                        c.left(Rect(wr.0 + 12, wr.1, wr.2 - 34, wr.3), &w_txt, 213, pal.text);
+                        draw_updown_chevrons(c, wr.0 + wr.2 - 14, wr.1 + 17, pal.dim);
+                        self.push_hit(Rect(wr.0, wr.1, wr.2 - 24, wr.3), HitAction::FocusResWidth);
+                        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1, 24, wr.3 / 2), HitAction::StepResWidth(16));
+                        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1 + wr.3 / 2, 24, wr.3 / 2), HitAction::StepResWidth(-16));
+
+                        rounded_border(c, hr, 8, 0x0b0b0e, if self.res_focus == ResFocus::Height { PRIMARY } else { pal.border }, 1);
+                        let h_txt = if self.res_focus == ResFocus::Height { format!("{}|", self.height_input) } else { self.height_input.clone() };
+                        c.left(Rect(hr.0 + 12, hr.1, hr.2 - 34, hr.3), &h_txt, 213, pal.text);
+                        draw_updown_chevrons(c, hr.0 + hr.2 - 14, hr.1 + 17, pal.dim);
+                        self.push_hit(Rect(hr.0, hr.1, hr.2 - 24, hr.3), HitAction::FocusResHeight);
+                        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1, 24, hr.3 / 2), HitAction::StepResHeight(16));
+                        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1 + hr.3 / 2, 24, hr.3 / 2), HitAction::StepResHeight(-16));
+
+                        let pw = (w - 24) / 5;
+                        for (i, p) in ResolutionPreset::ALL.iter().enumerate() {
+                            let active = self.settings.custom_height == p.height();
+                            self.draw_pill(c, u, pal, Rect(x + i as i32 * (pw + 6), cy + 62, pw, 28), p.label(), active, HitAction::SetResolutionPreset(*p));
+                        }
+                        cy += 98;
+                    }
                 }
                 MediaKind::Audio => {
                     c.left(Rect(x, cy, w, 18), "Output Format", 112, pal.dim);
@@ -1713,9 +1897,15 @@ impl App for CompressOApp {
                     }
                 }
                 if let Some(act) = found {
+                    if !matches!(act, HitAction::FocusResWidth | HitAction::FocusResHeight) {
+                        self.res_focus = ResFocus::None;
+                    }
                     self.handle_click(u, act);
-                } else if self.modal != Modal::None {
-                    self.modal = Modal::None;
+                } else {
+                    self.res_focus = ResFocus::None;
+                    if self.modal != Modal::None {
+                        self.modal = Modal::None;
+                    }
                     u.dirty();
                 }
             }
@@ -1740,6 +1930,74 @@ impl App for CompressOApp {
                 }
             }
             Input::Key(code, text) => {
+                if self.res_focus != ResFocus::None {
+                    if code == 1 || code == 28 {
+                        // Escape or Enter commits & unfocuses
+                        self.res_focus = ResFocus::None;
+                        self.width_input = self.settings.custom_width.to_string();
+                        self.height_input = self.settings.custom_height.to_string();
+                        u.dirty();
+                        return;
+                    } else if code == 15 {
+                        // Tab toggles between Width and Height
+                        self.res_focus = match self.res_focus {
+                            ResFocus::Width => ResFocus::Height,
+                            ResFocus::Height => ResFocus::Width,
+                            ResFocus::None => ResFocus::None,
+                        };
+                        u.dirty();
+                        return;
+                    } else if code == 14 {
+                        // Backspace
+                        match self.res_focus {
+                            ResFocus::Width => {
+                                self.width_input.pop();
+                                if let Ok(v) = self.width_input.parse::<u32>() {
+                                    if v >= 16 {
+                                        self.set_width_and_sync(v, false);
+                                    }
+                                }
+                            }
+                            ResFocus::Height => {
+                                self.height_input.pop();
+                                if let Ok(v) = self.height_input.parse::<u32>() {
+                                    if v >= 16 {
+                                        self.set_height_and_sync(v, false);
+                                    }
+                                }
+                            }
+                            ResFocus::None => {}
+                        }
+                        u.dirty();
+                        return;
+                    } else if let Some(ch) = text.chars().next().filter(|c| c.is_ascii_digit()) {
+                        match self.res_focus {
+                            ResFocus::Width => {
+                                if self.width_input.len() < 5 {
+                                    self.width_input.push(ch);
+                                    if let Ok(v) = self.width_input.parse::<u32>() {
+                                        if v >= 16 {
+                                            self.set_width_and_sync(v, false);
+                                        }
+                                    }
+                                }
+                            }
+                            ResFocus::Height => {
+                                if self.height_input.len() < 5 {
+                                    self.height_input.push(ch);
+                                    if let Ok(v) = self.height_input.parse::<u32>() {
+                                        if v >= 16 {
+                                            self.set_height_and_sync(v, false);
+                                        }
+                                    }
+                                }
+                            }
+                            ResFocus::None => {}
+                        }
+                        u.dirty();
+                        return;
+                    }
+                }
                 if code == 1 {
                     if self.modal != Modal::None {
                         self.modal = Modal::None;
@@ -1772,7 +2030,13 @@ impl App for CompressOApp {
         }
         self.hits.clear();
         let pal = Palette::for_theme(self.cfg.theme);
-        c.rect(Rect(0, 0, u.width, u.height), pal.bg);
+        if u.max {
+            c.rect(Rect(0, 0, u.width, u.height), pal.bg);
+        } else {
+            // True transparent Wayland SHM rounded window corners!
+            c.p.fill(0);
+            rounded_border(c, Rect(0, 0, u.width, u.height), 14, pal.bg, pal.border, 1);
+        }
 
         self.draw_titlebar(u, c, &pal);
 
@@ -1813,6 +2077,7 @@ impl App for CompressOApp {
                     if was_empty {
                         self.selected = 0;
                         self.settings_tab = SettingsTab::Primary;
+                        self.sync_resolution_from_media();
                     }
                     changed = true;
                 }

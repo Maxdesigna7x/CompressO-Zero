@@ -12,7 +12,11 @@ tmp=$(mktemp "$dest/.$bin.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 install -m755 "${CARGO_TARGET_DIR:-target}/release/$bin" "$tmp"
 mv -fT "$tmp" "$dest/$bin"
-install -Dm644 "assets/$id.png" "$data/icons/hicolor/256x256/apps/$id.png"
+install -Dm644 "assets/$id.png" "$data/icons/hicolor/512x512/apps/$id.png"
+install -Dm644 "assets/$id-256.png" "$data/icons/hicolor/256x256/apps/$id.png"
+if command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -f -t "$data/icons/hicolor" 2>/dev/null || true
+fi
 desktop="$data/applications/$id.desktop"
 while IFS= read -r line; do
     if [[ $line = Exec=* ]]; then
