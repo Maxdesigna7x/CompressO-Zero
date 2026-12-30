@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 220" width="260" height="220" fill="none">
+  <!-- 3 Sparkle burst lines above center card -->
+  <g stroke="#FF8400" stroke-width="3.2" stroke-linecap="round">
+    <line x1="130" y1="16" x2="130" y2="30"/>
+    <line x1="108" y1="21" x2="115" y2="33"/>
+    <line x1="152" y1="21" x2="145" y2="33"/>
+  </g>
+
+  <!-- Left Card (Video, tilted -13 deg) -->
+  <g transform="rotate(-13 76 112)">
+    <rect x="38" y="64" width="76" height="98" rx="11" fill="#0B0B0D" stroke="#FF8400" stroke-width="3.2"/>
+    <!-- White filmstrip video icon -->
+    <rect x="55" y="96" width="42" height="32" rx="4" stroke="#FFFFFF" stroke-width="2.6"/>
+    <!-- Sprocket holes -->
+    <g fill="#FFFFFF">
+      <rect x="59" y="100" width="3.5" height="3.5" rx="0.8"/>
+      <rect x="59" y="110" width="3.5" height="3.5" rx="0.8"/>
+      <rect x="59" y="120" width="3.5" height="3.5" rx="0.8"/>
+      <rect x="89.5" y="100" width="3.5" height="3.5" rx="0.8"/>
+      <rect x="89.5" y="110" width="3.5" height="3.5" rx="0.8"/>
+      <rect x="89.5" y="120" width="3.5" height="3.5" rx="0.8"/>
+    </g>
+    <!-- Play triangle inside filmstrip -->
+    <polygon points="72,106 83,112 72,118" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Right Card (Audio, tilted +13 deg) -->
+  <g transform="rotate(13 184 112)">
+    <rect x="146" y="64" width="76" height="98" rx="11" fill="#0B0B0D" stroke="#FF8400" stroke-width="3.2"/>
+    <!-- White audio waveform bars -->
+    <g stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round">
+      <line x1="166" y1="109" x2="166" y2="117"/>
+      <line x1="175" y1="102" x2="175" y2="124"/>
+      <line x1="184" y1="95"  x2="184" y2="131"/>
+      <line x1="193" y1="103" x2="193" y2="123"/>
+      <line x1="202" y1="109" x2="202" y2="117"/>
+    </g>
+  </g>
+
+  <!-- Center Card (Image, upright, foreground) -->
+  <g>
+    <rect x="92" y="48" width="76" height="100" rx="11" fill="#0B0B0D" stroke="#FF8400" stroke-width="3.2"/>
+    <!-- Folded corner accent -->
+    <path d="M150 48 L168 66 L154 66 Q150 66 150 62 Z" fill="#0B0B0D" stroke="#FF8400" stroke-width="2.6" stroke-linejoin="round"/>
+    <!-- White mountain + sun photo icon -->
+    <rect x="110" y="84" width="40" height="32" rx="4.5" stroke="#FFFFFF" stroke-width="2.6"/>
+    <circle cx="121" cy="94" r="3.2" fill="#FFFFFF"/>
+    <path d="M112 112 L123 101 L131 108 L139 99 L148 112" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Overlapping Circular Upload Badge at Bottom Center -->
+  <g>
+    <circle cx="130" cy="164" r="30" fill="#0B0B0D" stroke="#FF8400" stroke-width="3.4"/>
+    <!-- Upward arrow -->
+    <line x1="130" y1="177" x2="130" y2="152" stroke="#FF8400" stroke-width="3.6" stroke-linecap="round"/>
+    <path d="M119 162 L130 150 L141 162" stroke="#FF8400" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -2,38 +2,38 @@ mod compress;
 mod config;
 mod draw;
 mod media;
+mod player;
 
 use compress::{
     AudioBitrate, AudioChannels, AudioFormat, AudioTrackMode, CancelHandle, CompressSettings,
-    FpsOption, ImageFormat, ImageMaxWidth, ResolutionPreset, SpeedOption, TransformMode,
-    VideoCodec, VideoFormat, WorkerEvent, spawn_batch,
+    FpsOption, ImageFormat, ResolutionPreset, SpeedOption, TransformMode, VideoCodec, VideoFormat,
+    WorkerEvent, spawn_batch,
 };
 use config::{
     AppConfig, HistoryEntry, HistoryStore, Theme, load_config, load_history, save_config,
     save_history,
 };
 use draw::{
-    DANGER, PRIMARY, PRIMARY_HOVER, Palette, SUCCESS, blit_fit_rounded, circle, dashed_rect,
-    dim_overlay, draw_chevron_down, draw_close_circle, draw_curved_arrow, draw_drop_icon,
-    draw_folder_icon, draw_info_circle, draw_logo, draw_reset_icon, draw_updown_chevrons,
-    draw_zoom_icon, rounded_border,
+    DANGER, Icons, PRIMARY, PRIMARY_HOVER, Palette, SUCCESS, blit_fit_rounded, blit_icon_tinted,
+    circle, circle_f, dashed_rect, dim_overlay, draw_chevron_down, draw_curved_arrow, draw_logo,
+    lerp_color, rounded_border,
 };
 use media::{
     HwEncoders, ItemStatus, MediaItem, MediaKind, PreviewBitmap, format_bytes, format_duration,
     parse_drop_uris, probe_media,
 };
-
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-48.png");
+use player::VideoPlayer;
 use randy_wayland::{
     Action, App, Input, Options, Ui,
     paint::{Canvas, Rect},
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const TITLEBAR_H: i32 = 40;
+const TITLEBAR_H: i32 = 44;
 const BTN_LEFT: u32 = 272;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,8 +54,8 @@ enum BatchFilter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
-    Primary, // Video or Image or Audio
-    Audio,   // Audio tab when editing Video
+    Primary,
+    Audio,
     Others,
 }
 
@@ -84,15 +84,20 @@ enum HitAction {
     SelectItem(usize),
     RemoveItem(usize),
     SetFilter(BatchFilter),
+    // Video player controls
+    PlayerTogglePlay,
+    PlayerToggleMute,
+    PlayerToggleFullscreen,
+    PlayerSeek(Rect),
     // Right sidebar
     CyclePreset,
     SetSettingsTab(SettingsTab),
-    SetQualityMode(bool), // false = Quality, true = Target Size
+    SetQualityMode(bool),
     ToggleLossless,
     QualitySlider(Rect),
     TargetSlider(Rect),
     CompareSlider(Rect),
-    // Collapsible sections (left-toggle rows)
+    // Collapsible sections
     ToggleSectionCodec,
     ToggleSectionHdr,
     ToggleSectionResolution,
@@ -100,7 +105,7 @@ enum HitAction {
     ToggleSectionTrim,
     ToggleSectionSpeed,
     ToggleSectionFps,
-    // Options inside sections
+    // Options
     SetVideoFormat(VideoFormat),
     SetVideoCodec(VideoCodec),
     SetResolutionPreset(ResolutionPreset),
@@ -115,7 +120,6 @@ enum HitAction {
     SetFps(FpsOption),
     SetVideoAudio(AudioTrackMode),
     SetImageFormat(ImageFormat),
-    SetImageMaxWidth(ImageMaxWidth),
     SetAudioFormat(AudioFormat),
     SetAudioBitrate(AudioBitrate),
     SetAudioChannels(AudioChannels),
@@ -149,6 +153,9 @@ struct CompressOApp {
     history: HistoryStore,
     settings: CompressSettings,
     hw: HwEncoders,
+    icons: Icons,
+    player: VideoPlayer,
+    fullscreen: bool,
     items: Vec<MediaItem>,
     selected: usize,
     filter: BatchFilter,
@@ -157,7 +164,6 @@ struct CompressOApp {
     res_focus: ResFocus,
     width_input: String,
     height_input: String,
-    app_icon: Option<PreviewBitmap>,
     modal: Modal,
     next_id: u64,
     is_compressing: bool,
@@ -172,6 +178,10 @@ struct CompressOApp {
     scroll_left: i32,
     scroll_right: i32,
     toast: Option<(String, Instant, u32)>,
+    // Lightweight spring/lerp animation states (0.0 .. 1.0)
+    anim: HashMap<&'static str, f32>,
+    anim_active: bool,
+    last_frame: Instant,
     startup_ms: f64,
     start_instant: Instant,
 }
@@ -192,15 +202,14 @@ impl CompressOApp {
             let _ = tx_hw.send(BgMsg::HwDetected(hw));
         });
 
-        let app_icon = image::load_from_memory(APP_ICON_PNG)
-            .ok()
-            .map(|im| PreviewBitmap::from_dynamic_image(&im, 48, 48));
-
         let mut app = Self {
             cfg,
             history,
             settings,
             hw: HwEncoders::default(),
+            icons: Icons::load(),
+            player: VideoPlayer::new(),
+            fullscreen: false,
             items: Vec::new(),
             selected: 0,
             filter: BatchFilter::All,
@@ -209,7 +218,6 @@ impl CompressOApp {
             res_focus: ResFocus::None,
             width_input: "1280".into(),
             height_input: "720".into(),
-            app_icon,
             modal: Modal::None,
             next_id: 1,
             is_compressing: false,
@@ -224,6 +232,9 @@ impl CompressOApp {
             scroll_left: 0,
             scroll_right: 0,
             toast: None,
+            anim: HashMap::new(),
+            anim_active: false,
+            last_frame: Instant::now(),
             startup_ms: 0.0,
             start_instant,
         };
@@ -231,6 +242,19 @@ impl CompressOApp {
             app.add_paths(initial_paths);
         }
         app
+    }
+
+    fn anim_val(&mut self, key: &'static str, target: f32, dt: f32) -> f32 {
+        let cur = self.anim.entry(key).or_insert(target);
+        let diff = target - *cur;
+        if diff.abs() < 0.005 {
+            *cur = target;
+        } else {
+            let step = (dt * 14.0).clamp(0.08, 0.45);
+            *cur += diff * step;
+            self.anim_active = true;
+        }
+        *cur
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, col: u32) {
@@ -287,6 +311,7 @@ impl CompressOApp {
         if self.items.is_empty() || self.is_compressing {
             return;
         }
+        self.player.stop();
         self.is_compressing = true;
         self.is_completed = false;
         for item in &mut self.items {
@@ -428,6 +453,47 @@ impl CompressOApp {
         let _ = Command::new("xdg-open").arg(dir).spawn();
     }
 
+    fn toggle_playback(&mut self) {
+        let Some(item) = self.items.get(self.selected).cloned() else {
+            return;
+        };
+        if item.kind != MediaKind::Video {
+            return;
+        }
+        if self.player.playing {
+            self.player.stop();
+        } else {
+            self.player.start(
+                item.path,
+                self.player.position_secs,
+                item.duration_secs,
+                item.display_width.max(item.width),
+                item.display_height.max(item.height),
+            );
+        }
+    }
+
+    fn seek_video(&mut self, frac: f32) {
+        let Some(item) = self.items.get(self.selected).cloned() else {
+            return;
+        };
+        if item.kind != MediaKind::Video || item.duration_secs <= 0.05 {
+            return;
+        }
+        let target = (frac.clamp(0.0, 1.0) as f64) * item.duration_secs;
+        if self.player.playing {
+            self.player.start(
+                item.path,
+                target,
+                item.duration_secs,
+                item.display_width.max(item.width),
+                item.display_height.max(item.height),
+            );
+        } else {
+            self.player.seek_paused(item.path, target);
+        }
+    }
+
     fn active_kind(&self) -> MediaKind {
         self.items
             .get(self.selected)
@@ -465,6 +531,7 @@ impl CompressOApp {
             self.settings.custom_height = h;
             self.width_input = w.to_string();
             self.height_input = h.to_string();
+            self.player.reset(item.duration_secs);
         }
     }
 
@@ -530,6 +597,10 @@ impl CompressOApp {
             HitAction::CompareSlider(r) => {
                 self.compare_pos = ((mx - r.0) as f32 / r.2.max(1) as f32).clamp(0.05, 0.95);
             }
+            HitAction::PlayerSeek(r) => {
+                let t = ((mx - r.0) as f32 / r.2.max(1) as f32).clamp(0.0, 1.0);
+                self.seek_video(t);
+            }
             _ => {}
         }
     }
@@ -539,7 +610,10 @@ impl CompressOApp {
             HitAction::TitleDrag => u.action = Action::Move,
             HitAction::WinMin => u.action = Action::Min,
             HitAction::WinMax => u.action = Action::Max,
-            HitAction::WinClose => u.quit = true,
+            HitAction::WinClose => {
+                self.player.stop();
+                u.quit = true;
+            }
             HitAction::ToggleTheme => {
                 self.cfg.theme = match self.cfg.theme {
                     Theme::Dark => Theme::Light,
@@ -571,6 +645,7 @@ impl CompressOApp {
             HitAction::CloseModal => self.modal = Modal::None,
             HitAction::PickFiles => self.open_file_dialog(),
             HitAction::ExitToDropzone => {
+                self.player.stop();
                 if self.is_compressing {
                     self.cancel_compression();
                 }
@@ -596,6 +671,7 @@ impl CompressOApp {
             }
             HitAction::RemoveItem(idx) => {
                 if idx < self.items.len() && !self.is_compressing {
+                    self.player.stop();
                     self.items.remove(idx);
                     if self.selected >= self.items.len() && !self.items.is_empty() {
                         self.selected = self.items.len() - 1;
@@ -606,6 +682,26 @@ impl CompressOApp {
                 }
             }
             HitAction::SetFilter(f) => self.filter = f,
+            HitAction::PlayerTogglePlay => self.toggle_playback(),
+            HitAction::PlayerToggleMute => {
+                self.player.muted = !self.player.muted;
+                if self.player.playing {
+                    // Restart playback at current position with updated mute state
+                    if let Some(item) = self.items.get(self.selected).cloned() {
+                        self.player.start(
+                            item.path,
+                            self.player.position_secs,
+                            item.duration_secs,
+                            item.display_width.max(item.width),
+                            item.display_height.max(item.height),
+                        );
+                    }
+                }
+            }
+            HitAction::PlayerToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                u.action = Action::Fullscreen(self.fullscreen);
+            }
             HitAction::CyclePreset => {
                 let next = self.settings.preset.next();
                 self.settings.apply_preset(next);
@@ -614,18 +710,10 @@ impl CompressOApp {
                 self.settings_tab = t;
                 self.scroll_right = 0;
             }
-            HitAction::SetQualityMode(target) => {
-                self.settings.use_target_size = target;
-            }
-            HitAction::ToggleLossless => {
-                self.settings.lossless = !self.settings.lossless;
-            }
-            HitAction::ToggleSectionCodec => {
-                self.settings.enable_codec = !self.settings.enable_codec;
-            }
-            HitAction::ToggleSectionHdr => {
-                self.settings.enable_hdr_boost = !self.settings.enable_hdr_boost;
-            }
+            HitAction::SetQualityMode(target) => self.settings.use_target_size = target,
+            HitAction::ToggleLossless => self.settings.lossless = !self.settings.lossless,
+            HitAction::ToggleSectionCodec => self.settings.enable_codec = !self.settings.enable_codec,
+            HitAction::ToggleSectionHdr => self.settings.enable_hdr_boost = !self.settings.enable_hdr_boost,
             HitAction::ToggleSectionResolution => {
                 self.settings.enable_resolution = !self.settings.enable_resolution;
                 if self.settings.enable_resolution {
@@ -634,15 +722,9 @@ impl CompressOApp {
                     self.res_focus = ResFocus::None;
                 }
             }
-            HitAction::ToggleSectionTransform => {
-                self.settings.enable_transform = !self.settings.enable_transform;
-            }
-            HitAction::ToggleSectionTrim => {
-                self.settings.enable_trim = !self.settings.enable_trim;
-            }
-            HitAction::ToggleSectionSpeed => {
-                self.settings.enable_speed = !self.settings.enable_speed;
-            }
+            HitAction::ToggleSectionTransform => self.settings.enable_transform = !self.settings.enable_transform,
+            HitAction::ToggleSectionTrim => self.settings.enable_trim = !self.settings.enable_trim,
+            HitAction::ToggleSectionSpeed => self.settings.enable_speed = !self.settings.enable_speed,
             HitAction::ToggleSectionFps => {
                 self.enable_fps_section = !self.enable_fps_section;
                 if !self.enable_fps_section {
@@ -655,12 +737,8 @@ impl CompressOApp {
                 self.res_focus = ResFocus::None;
                 self.set_height_and_sync(p.height(), true);
             }
-            HitAction::FocusResWidth => {
-                self.res_focus = ResFocus::Width;
-            }
-            HitAction::FocusResHeight => {
-                self.res_focus = ResFocus::Height;
-            }
+            HitAction::FocusResWidth => self.res_focus = ResFocus::Width,
+            HitAction::FocusResHeight => self.res_focus = ResFocus::Height,
             HitAction::StepResWidth(delta) => {
                 let next = (self.settings.custom_width as i32 + delta).max(16) as u32;
                 self.set_width_and_sync(next, true);
@@ -682,7 +760,6 @@ impl CompressOApp {
             HitAction::SetFps(v) => self.settings.video_fps = v,
             HitAction::SetVideoAudio(v) => self.settings.video_audio = v,
             HitAction::SetImageFormat(v) => self.settings.image_format = v,
-            HitAction::SetImageMaxWidth(v) => self.settings.image_max_width = v,
             HitAction::SetAudioFormat(v) => self.settings.audio_format = v,
             HitAction::SetAudioBitrate(v) => self.settings.audio_bitrate = v,
             HitAction::SetAudioChannels(v) => self.settings.audio_channels = v,
@@ -698,7 +775,8 @@ impl CompressOApp {
             }
             HitAction::QualitySlider(_)
             | HitAction::TargetSlider(_)
-            | HitAction::CompareSlider(_) => {
+            | HitAction::CompareSlider(_)
+            | HitAction::PlayerSeek(_) => {
                 self.dragging_slider = Some(action);
                 self.update_slider(action, u.cursor.0);
             }
@@ -760,24 +838,72 @@ impl CompressOApp {
         self.push_hit(rect, action);
     }
 
-    /// CompressO's signature left-aligned toggle row: [Switch]  Label
+    fn draw_icon_btn(
+        &mut self,
+        c: &mut Canvas,
+        u: &Ui,
+        pal: &Palette,
+        rect: Rect,
+        icon: Option<&PreviewBitmap>,
+        active: bool,
+        action: HitAction,
+    ) {
+        let hov = rect.has(u.cursor.0, u.cursor.1);
+        let bg = if active {
+            0x27272e
+        } else if hov {
+            pal.pill_hover
+        } else {
+            pal.pill_bg
+        };
+        let border = if active {
+            PRIMARY
+        } else if hov {
+            pal.border_hover
+        } else {
+            pal.border
+        };
+        rounded_border(c, rect, 8, bg, border, 1);
+        let fg = if active {
+            PRIMARY
+        } else if hov {
+            pal.text
+        } else {
+            pal.muted
+        };
+        let isz = (rect.2 - 12).clamp(14, 18);
+        let ir = Rect(
+            rect.0 + (rect.2 - isz) / 2,
+            rect.1 + (rect.3 - isz) / 2,
+            isz,
+            isz,
+        );
+        blit_icon_tinted(c, ir, icon, fg);
+        self.push_hit(rect, action);
+    }
+
+    /// Smoothly animated left-aligned toggle switch!
     fn draw_left_toggle(
         &mut self,
         c: &mut Canvas,
         u: &Ui,
         pal: &Palette,
         rect: Rect,
+        key: &'static str,
         label: &str,
         on: bool,
+        dt: f32,
         action: HitAction,
     ) {
         let hovered = rect.has(u.cursor.0, u.cursor.1);
-        let sw = Rect(rect.0, rect.1 + (rect.3 - 22) / 2, 40, 22);
-        c.rounded(sw, 11, if on { PRIMARY } else { 0x2c2c30 });
-        let knob_x = if on { sw.0 + sw.2 - 11 } else { sw.0 + 11 };
-        circle(c, knob_x, sw.1 + 11, 8, 0xffffff);
+        let t = self.anim_val(key, if on { 1.0 } else { 0.0 }, dt);
+        let sw = Rect(rect.0, rect.1 + (rect.3 - 20) / 2, 38, 20);
+        let track_col = lerp_color(0x2b2b32, PRIMARY, t);
+        c.rounded(sw, 10, track_col);
+        let knob_x = (sw.0 + 10) as f32 + t * ((sw.2 - 20) as f32);
+        circle_f(c, knob_x, (sw.1 + 10) as f32, 7.2, 0xffffff);
         c.left(
-            Rect(rect.0 + 50, rect.1, rect.2 - 50, rect.3),
+            Rect(rect.0 + 48, rect.1, rect.2 - 48, rect.3),
             label,
             113,
             if on || hovered { pal.text } else { pal.muted },
@@ -785,38 +911,41 @@ impl CompressOApp {
         self.push_hit(rect, action);
     }
 
-    /// CompressO's signature chunky quality/target bar slider (height 36px, dark zinc fill, vertical thumb, orange value)
-    fn draw_chunky_slider(
+    /// Mockup-faithful orange slider with circular white thumb
+    fn draw_quality_slider(
         &mut self,
         c: &mut Canvas,
         pal: &Palette,
-        rect: Rect,
+        row: Rect,
         t: f32,
         left_label: &str,
         right_value: &str,
         action: HitAction,
     ) {
         let t = t.clamp(0.0, 1.0);
-        rounded_border(c, rect, 10, 0x09090b, pal.border, 1);
-        let inner = rect.inset(2);
-        let fill_w = ((inner.2 as f32) * t).round() as i32;
-        if fill_w > 6 {
-            c.rounded(Rect(inner.0, inner.1, fill_w, inner.3), 8, 0x252529);
+        let lbl_w = c.width(left_label, 113) + 12;
+        let val_w = 56;
+        c.left(Rect(row.0, row.1, lbl_w, row.3), left_label, 113, pal.muted);
+        c.right(Rect(row.0 + row.2 - val_w, row.1, val_w, row.3), right_value, 213, PRIMARY);
+
+        let track_r = Rect(row.0 + lbl_w + 4, row.1, row.2 - lbl_w - val_w - 8, row.3);
+        let cy = track_r.1 + track_r.3 / 2;
+        c.rounded(Rect(track_r.0, cy - 3, track_r.2, 6), 3, pal.track);
+        let fill_w = ((track_r.2 as f32) * t).round() as i32;
+        if fill_w > 0 {
+            c.rounded(Rect(track_r.0, cy - 3, fill_w.max(6), 6), 3, PRIMARY);
         }
-        // Vertical thumb indicator bar
-        let thumb_x = (inner.0 + fill_w - 2).clamp(inner.0 + 4, inner.0 + inner.2 - 4);
-        c.rounded(Rect(thumb_x - 1, inner.1 + 7, 3, inner.3 - 14), 1, 0xd4d4d8);
-        c.left(Rect(rect.0 + 12, rect.1, rect.2 / 2, rect.3), left_label, 113, pal.muted);
-        c.right(Rect(rect.0 + rect.2 / 2, rect.1, rect.2 / 2 - 12, rect.3), right_value, 213, PRIMARY);
-        self.push_hit(rect, action);
+        let tx = track_r.0 + fill_w;
+        circle_f(c, tx as f32, cy as f32, 7.5, 0xffffff);
+        self.push_hit(track_r, action);
     }
 
     fn draw_titlebar(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette) {
-        draw_logo(c, 16, 6, pal.text, self.app_icon.as_ref());
+        draw_logo(c, 16, 8, pal.text, self.icons.app.as_ref());
 
         let mut rx = u.width - 14;
-        let btn_y = 6;
-        let btn_h = 26;
+        let btn_y = 8;
+        let btn_h = 28;
 
         for &(kind, act, is_close) in &[
             (2u8, HitAction::WinClose, true),
@@ -832,7 +961,7 @@ impl CompressOApp {
             let fg = if hov && is_close { 0xffffff } else { pal.muted };
             let (cx, cy) = r.mid();
             match kind {
-                0 => c.line(cx - 5, cy, cx + 5, cy, 1.5, fg),
+                0 => c.line(cx - 5, cy, cx + 5, cy, 1.6, fg),
                 1 => {
                     rounded_border(
                         c,
@@ -844,73 +973,113 @@ impl CompressOApp {
                     );
                 }
                 _ => {
-                    c.line(cx - 4, cy - 4, cx + 4, cy + 4, 1.5, fg);
-                    c.line(cx + 4, cy - 4, cx - 4, cy + 4, 1.5, fg);
+                    c.line(cx - 4, cy - 4, cx + 4, cy + 4, 1.6, fg);
+                    c.line(cx + 4, cy - 4, cx - 4, cy + 4, 1.6, fg);
                 }
             }
             self.push_hit(r, act);
         }
 
         rx -= 10;
-        c.rect(Rect(rx, 11, 1, 16), pal.border);
-        rx -= 8;
+        c.rect(Rect(rx, 13, 1, 18), pal.border);
+        rx -= 10;
 
-        for &(label, act, active) in &[
-            ("Settings", HitAction::OpenSettings, self.modal == Modal::Settings),
-            ("History", HitAction::OpenHistory, self.modal == Modal::History),
-            (
-                if self.cfg.theme == Theme::Dark { "Light" } else { "Dark" },
-                HitAction::ToggleTheme,
-                false,
-            ),
-        ] {
-            let bw = c.width(label, 112) + 18;
-            rx -= bw + 6;
-            let r = Rect(rx, btn_y, bw, btn_h);
-            self.draw_pill(c, u, pal, r, label, active, act);
-        }
+        // Crisp HiDPI icon buttons matching the mockup: [Settings] [History] [Theme]
+        let set_r = Rect(rx - 30, btn_y, 30, btn_h);
+        let ico_set = self.icons.settings.clone();
+        self.draw_icon_btn(c, u, pal, set_r, ico_set.as_ref(), self.modal == Modal::Settings, HitAction::OpenSettings);
+        rx -= 36;
+
+        let hist_r = Rect(rx - 30, btn_y, 30, btn_h);
+        let ico_hist = self.icons.history.clone();
+        self.draw_icon_btn(c, u, pal, hist_r, ico_hist.as_ref(), self.modal == Modal::History, HitAction::OpenHistory);
+        rx -= 36;
+
+        let th_r = Rect(rx - 30, btn_y, 30, btn_h);
+        let ico_th = if self.cfg.theme == Theme::Dark {
+            self.icons.moon.clone()
+        } else {
+            self.icons.sun.clone()
+        };
+        self.draw_icon_btn(c, u, pal, th_r, ico_th.as_ref(), false, HitAction::ToggleTheme);
+        rx -= 36;
 
         self.push_hit(Rect(0, 0, rx.max(180), TITLEBAR_H), HitAction::TitleDrag);
     }
 
-    fn draw_dropzone(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette) {
-        let pad_x = (u.width / 8).clamp(48, 180);
-        let pad_y = (u.height / 8).clamp(40, 100);
+    fn draw_dropzone(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, dt: f32) {
+        let pad_x = (u.width / 12).clamp(36, 120);
+        let pad_y = (u.height / 14).clamp(24, 60);
         let drop_r = Rect(
             pad_x,
             TITLEBAR_H + pad_y,
             u.width - pad_x * 2,
-            u.height - TITLEBAR_H - pad_y * 2 - 40,
+            u.height - TITLEBAR_H - pad_y * 2 - 36,
         );
         let hov = drop_r.has(u.cursor.0, u.cursor.1) && self.modal == Modal::None;
-        c.rounded(drop_r, 18, if hov { pal.surface_alt } else { pal.surface });
-        dashed_rect(c, drop_r, if hov { PRIMARY } else { pal.border_hover });
+        let hov_t = self.anim_val("drop_hov", if hov { 1.0 } else { 0.0 }, dt);
+
+        let card_bg = lerp_color(pal.surface, 0x111115, hov_t);
+        let dash_col = lerp_color(0xb35c00, PRIMARY, hov_t);
+        c.rounded(drop_r, 18, card_bg);
+        dashed_rect(c, drop_r, dash_col);
 
         let (cx, cy) = drop_r.mid();
-        draw_drop_icon(c, cx, cy - 56, if hov { PRIMARY } else { pal.muted });
+
+        // Exact SVG-rasterized Hero Artwork with gentle hover lift!
+        let lift = (hov_t * 5.0).round() as i32;
+        if let Some(hero) = &self.icons.dropzone_hero {
+            let hw = 220;
+            let hh = 186;
+            let hr = Rect(cx - hw / 2, cy - 178 - lift, hw, hh);
+            let _ = blit_fit_rounded(c, hr, hero, 0, None, None);
+        }
+
         c.center(
-            Rect(drop_r.0 + 20, cy - 10, drop_r.2 - 40, 34),
+            Rect(drop_r.0 + 20, cy + 16, drop_r.2 - 40, 34),
             "Drop videos, images or audio here",
-            222,
+            224,
             pal.text,
         );
         c.center(
-            Rect(drop_r.0 + 20, cy + 28, drop_r.2 - 40, 24),
+            Rect(drop_r.0 + 20, cy + 54, drop_r.2 - 40, 22),
             "or click to browse  ·  Ctrl+O to open  ·  Ctrl+V to paste",
             114,
             pal.muted,
         );
 
+        // Vibrant Orange "Browse files" CTA button with folder icon (exact match to mockup!)
+        let btn_w = 196;
+        let btn_h = 44;
+        let btn_r = Rect(cx - btn_w / 2, cy + 92, btn_w, btn_h);
+        let btn_hov = btn_r.has(u.cursor.0, u.cursor.1);
+        let btn_t = self.anim_val("browse_hov", if btn_hov { 1.0 } else { 0.0 }, dt);
+        let btn_col = lerp_color(PRIMARY, PRIMARY_HOVER, btn_t);
+        c.rounded(btn_r, 10, btn_col);
+        blit_icon_tinted(
+            c,
+            Rect(btn_r.0 + 30, btn_r.1 + 13, 18, 18),
+            self.icons.folder.as_ref(),
+            0xffffff,
+        );
+        c.left(
+            Rect(btn_r.0 + 56, btn_r.1, btn_r.2 - 64, btn_r.3),
+            "Browse files",
+            215,
+            0xffffff,
+        );
+
+        // Format pills row
         let formats = ["MP4", "MKV", "MOV", "WEBM", "PNG", "JPG", "WEBP", "AVIF", "GIF", "MP3", "FLAC"];
-        let badge_w = 54;
-        let gap = 8;
+        let badge_w = 50;
+        let gap = 7;
         let total_w = formats.len() as i32 * badge_w + (formats.len() as i32 - 1) * gap;
         let mut bx = cx - total_w / 2;
-        let by = cy + 68;
+        let by = cy + 154;
         for fmt in formats {
             let br = Rect(bx, by, badge_w, 24);
             rounded_border(c, br, 6, pal.pill_bg, pal.border, 1);
-            c.center(br, fmt, 111, pal.dim);
+            c.center(br, fmt, 111, pal.muted);
             bx += badge_w + gap;
         }
 
@@ -922,32 +1091,30 @@ impl CompressOApp {
             "Wayland Native Zero Engine  ·  Startup {:.1} ms  ·  {}  ·  Total Saved: {}",
             self.startup_ms, hw_str, saved
         );
-        c.center(Rect(20, u.height - 30, u.width - 40, 20), &footer, 112, pal.dim);
+        c.center(Rect(20, u.height - 28, u.width - 40, 20), &footer, 112, pal.dim);
     }
 
-    fn draw_workspace(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette) {
+    fn draw_workspace(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, dt: f32) {
         let pad = 16;
         let gap = 16;
         let top = TITLEBAR_H + 6;
-        let avail_h = (u.height - top - pad).max(360);
-        let right_w = (u.width * 31 / 100).clamp(320, 390);
+        let avail_h = (u.height - top - pad).max(380);
+        let right_w = (u.width * 33 / 100).clamp(330, 400);
         let left_w = (u.width - pad * 2 - gap - right_w).max(360);
 
         let left_r = Rect(pad, top, left_w, avail_h);
         let right_r = Rect(pad + left_w + gap, top, right_w, avail_h);
 
-        // Exact CompressO pure-black cards with crisp subtle border
         rounded_border(c, left_r, 14, pal.surface, pal.border, 1);
         self.draw_left_panel(u, c, pal, left_r);
 
         rounded_border(c, right_r, 14, pal.surface, pal.border, 1);
-        self.draw_right_panel(u, c, pal, right_r);
+        self.draw_right_panel(u, c, pal, right_r, dt);
     }
 
     fn draw_left_panel(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, panel: Rect) {
         if self.items.len() > 1 {
-            // Batch mode header
-            let back_r = Rect(panel.0 + 16, panel.1 + 14, 78, 30);
+            let back_r = Rect(panel.0 + 16, panel.1 + 14, 72, 30);
             self.draw_pill(c, u, pal, back_r, "Clear", false, HitAction::ExitToDropzone);
 
             let tabs = [
@@ -960,30 +1127,19 @@ impl CompressOApp {
             let total = tw * 4 + 12;
             let mut tx = panel.0 + (panel.2 - total) / 2;
             for (label, f) in tabs {
-                self.draw_pill(
-                    c,
-                    u,
-                    pal,
-                    Rect(tx, panel.1 + 14, tw, 30),
-                    label,
-                    self.filter == f,
-                    HitAction::SetFilter(f),
-                );
+                self.draw_pill(c, u, pal, Rect(tx, panel.1 + 14, tw, 30), label, self.filter == f, HitAction::SetFilter(f));
                 tx += tw + 4;
             }
 
-            let add_r = Rect(panel.0 + panel.2 - 114, panel.1 + 14, 98, 30);
+            let add_r = Rect(panel.0 + panel.2 - 46, panel.1 + 14, 30, 30);
+            let ico_plus = self.icons.plus.clone();
             if self.is_completed {
-                self.draw_pill(c, u, pal, add_r, "Redo", false, HitAction::Reconfigure);
+                let redo_r = Rect(panel.0 + panel.2 - 76, panel.1 + 14, 60, 30);
+                self.draw_pill(c, u, pal, redo_r, "Redo", false, HitAction::Reconfigure);
             } else if !self.is_compressing {
-                self.draw_pill(c, u, pal, add_r, "+ Add more", false, HitAction::PickFiles);
+                self.draw_icon_btn(c, u, pal, add_r, ico_plus.as_ref(), false, HitAction::PickFiles);
             }
-            self.draw_batch_list(
-                u,
-                c,
-                pal,
-                Rect(panel.0 + 16, panel.1 + 58, panel.2 - 32, panel.3 - 74),
-            );
+            self.draw_batch_list(u, c, pal, Rect(panel.0 + 16, panel.1 + 58, panel.2 - 32, panel.3 - 74));
             return;
         }
 
@@ -991,47 +1147,48 @@ impl CompressOApp {
             return;
         };
 
-        // Top-left: (x) [Filename pill] + [Folder icon] — exact 1-to-1 match to CompressO!
-        let close_r = Rect(panel.0 + 18, panel.1 + 16, 28, 28);
+        // Top-left: crisp close_circle icon + filename pill + folder icon
+        let close_r = Rect(panel.0 + 16, panel.1 + 14, 28, 28);
         let close_hov = close_r.has(u.cursor.0, u.cursor.1);
-        draw_close_circle(
+        blit_icon_tinted(
             c,
-            close_r.0 + 14,
-            close_r.1 + 14,
+            Rect(close_r.0 + 5, close_r.1 + 5, 18, 18),
+            self.icons.close_circle.as_ref(),
             if close_hov { pal.text } else { pal.muted },
         );
         self.push_hit(close_r, HitAction::ExitToDropzone);
 
-        let name_pill_w = (c.width(&item.name, 113) + 26).clamp(110, 210);
-        let name_pill = Rect(panel.0 + 50, panel.1 + 16, name_pill_w, 28);
+        let name_pill_w = (c.width(&item.name, 113) + 28).clamp(120, 240);
+        let name_pill = Rect(panel.0 + 50, panel.1 + 14, name_pill_w, 28);
         c.rounded(name_pill, 14, pal.surface_alt);
         c.left(Rect(name_pill.0 + 12, name_pill.1, name_pill.2 - 24, name_pill.3), &item.name, 113, pal.text);
 
-        let folder_r = Rect(name_pill.0 + name_pill.2 + 8, panel.1 + 16, 28, 28);
+        let folder_r = Rect(name_pill.0 + name_pill.2 + 8, panel.1 + 14, 28, 28);
         let folder_hov = folder_r.has(u.cursor.0, u.cursor.1);
-        draw_folder_icon(
+        blit_icon_tinted(
             c,
-            folder_r.0 + 14,
-            folder_r.1 + 14,
+            Rect(folder_r.0 + 5, folder_r.1 + 5, 18, 18),
+            self.icons.folder.as_ref(),
             if folder_hov { pal.text } else { pal.muted },
         );
         self.push_hit(folder_r, HitAction::OpenSourceFolder);
 
-        // Top-right: "+ Add more" pill (or "Redo" after completion)
-        let add_r = Rect(panel.0 + panel.2 - 118, panel.1 + 16, 100, 30);
+        // Top-right: crisp "+" icon button (exact match to mockup!) or "Redo"
         if self.is_completed {
-            self.draw_pill(c, u, pal, add_r, "Redo", false, HitAction::Reconfigure);
+            let redo_r = Rect(panel.0 + panel.2 - 78, panel.1 + 14, 62, 28);
+            self.draw_pill(c, u, pal, redo_r, "Redo", false, HitAction::Reconfigure);
         } else if !self.is_compressing {
-            self.draw_pill(c, u, pal, add_r, "+ Add more", false, HitAction::PickFiles);
+            let add_r = Rect(panel.0 + panel.2 - 46, panel.1 + 14, 30, 28);
+            let ico_plus = self.icons.plus.clone();
+            self.draw_icon_btn(c, u, pal, add_r, ico_plus.as_ref(), false, HitAction::PickFiles);
         }
 
-        // Main preview area + bottom metadata strip
         self.draw_single_preview(
             u,
             c,
             pal,
             &item,
-            Rect(panel.0 + 22, panel.1 + 60, panel.2 - 44, panel.3 - 76),
+            Rect(panel.0 + 20, panel.1 + 56, panel.2 - 40, panel.3 - 72),
         );
     }
 
@@ -1043,19 +1200,27 @@ impl CompressOApp {
         item: &MediaItem,
         area: Rect,
     ) {
+        let has_player = item.kind == MediaKind::Video && matches!(item.status, ItemStatus::Idle);
+        let player_h = if has_player { 44 } else { 0 };
         let bottom_h = match &item.status {
             ItemStatus::Done { .. } => 124,
             ItemStatus::Compressing { .. } => 72,
             ItemStatus::Error(_) => 54,
-            ItemStatus::Idle => 62,
+            ItemStatus::Idle => 58,
         };
-        let prev_r = Rect(area.0, area.1, area.2, (area.3 - bottom_h - 14).max(160));
+        let gap_p = if has_player { 12 } else { 0 };
+        let prev_r = Rect(
+            area.0,
+            area.1,
+            area.2,
+            (area.3 - bottom_h - player_h - gap_p - 12).max(160),
+        );
 
         if let Some(bmp) = &item.preview {
-            let fitted = if let Some(after) = &item.compressed_preview {
-                let f = blit_fit_rounded(c, prev_r, bmp, 18, None, None);
+            if let Some(after) = &item.compressed_preview {
+                let f = blit_fit_rounded(c, prev_r, bmp, 16, None, None);
                 let split_x = f.0 + ((f.2 as f32) * self.compare_pos).round() as i32;
-                let _ = blit_fit_rounded(c, prev_r, after, 18, Some(split_x), None);
+                let _ = blit_fit_rounded(c, prev_r, after, 16, Some(split_x), None);
                 c.line(split_x, f.1, split_x, f.1 + f.3, 2.0, PRIMARY);
                 circle(c, split_x, f.1 + f.3 / 2, 12, PRIMARY);
                 c.center(Rect(split_x - 12, f.1 + f.3 / 2 - 10, 24, 20), "<>", 212, 0x000000);
@@ -1066,44 +1231,120 @@ impl CompressOApp {
                 c.rounded(rb, 6, PRIMARY);
                 c.center(rb, "After", 211, 0xffffff);
                 self.push_hit(f, HitAction::CompareSlider(f));
-                f
             } else {
-                blit_fit_rounded(c, prev_r, bmp, 18, None, None)
-            };
-
-            // Bottom-right overlay (i) & zoom buttons inside preview (exact match to original CompressO!)
-            if fitted.2 > 80 && fitted.3 > 60 {
-                let info_r = Rect(fitted.0 + fitted.2 - 60, fitted.1 + fitted.3 - 34, 24, 24);
-                let zoom_r = Rect(fitted.0 + fitted.2 - 32, fitted.1 + fitted.3 - 34, 24, 24);
-                circle(c, info_r.0 + 12, info_r.1 + 12, 12, 0x18181b);
-                draw_info_circle(c, info_r.0 + 12, info_r.1 + 12, 0xffffff);
-                self.push_hit(info_r, HitAction::OpenFullInfo);
-
-                circle(c, zoom_r.0 + 12, zoom_r.1 + 12, 12, 0x18181b);
-                draw_zoom_icon(c, zoom_r.0 + 12, zoom_r.1 + 12, 0xffffff);
-                self.push_hit(zoom_r, HitAction::OpenFullInfo);
+                let fitted = blit_fit_rounded(c, prev_r, bmp, 16, None, None);
+                if has_player {
+                    // Clicking video toggles play/pause!
+                    self.push_hit(fitted, HitAction::PlayerTogglePlay);
+                }
             }
         } else {
             let (cx, cy) = prev_r.mid();
             circle(c, cx, cy - 12, 36, pal.surface_alt);
-            c.center(
-                Rect(cx - 36, cy - 28, 72, 32),
-                match item.kind {
-                    MediaKind::Audio => "AUD",
-                    MediaKind::Video => "VID",
-                    MediaKind::Image => "IMG",
-                },
-                218,
-                PRIMARY,
-            );
+            let ico = match item.kind {
+                MediaKind::Audio => self.icons.audio.as_ref(),
+                MediaKind::Video => self.icons.video.as_ref(),
+                MediaKind::Image => self.icons.image.as_ref(),
+            };
+            blit_icon_tinted(c, Rect(cx - 16, cy - 28, 32, 32), ico, PRIMARY);
             c.center(Rect(prev_r.0, cy + 32, prev_r.2, 22), item.kind.label(), 114, pal.muted);
         }
 
+        // Video Playback Control Bar (EXACT match to Image 2 mockup!)
+        let mut next_y = prev_r.1 + prev_r.3 + 12;
+        if has_player {
+            let pb = Rect(area.0, next_y, area.2, player_h);
+            rounded_border(c, pb, 12, 0x111115, pal.border, 1);
+
+            // Play / Pause button
+            let play_r = Rect(pb.0 + 10, pb.1 + 6, 32, 32);
+            let play_hov = play_r.has(u.cursor.0, u.cursor.1);
+            if play_hov {
+                c.rounded(play_r, 8, pal.pill_hover);
+            }
+            let p_ico = if self.player.playing {
+                self.icons.pause.as_ref()
+            } else {
+                self.icons.play.as_ref()
+            };
+            blit_icon_tinted(c, Rect(play_r.0 + 7, play_r.1 + 7, 18, 18), p_ico, 0xffffff);
+            self.push_hit(play_r, HitAction::PlayerTogglePlay);
+
+            // Time display: 0:00 / 0:33
+            let cur_s = format_mmss(self.player.position_secs);
+            let tot_s = format_mmss(item.duration_secs);
+            let time_txt = format!("{cur_s} / {tot_s}");
+            let time_w = 88;
+            c.left(Rect(pb.0 + 48, pb.1, time_w, pb.3), &time_txt, 112, pal.muted);
+
+            // Right controls: Volume/Mute + Fullscreen
+            let fs_r = Rect(pb.0 + pb.2 - 38, pb.1 + 6, 30, 32);
+            let fs_hov = fs_r.has(u.cursor.0, u.cursor.1);
+            if fs_hov {
+                c.rounded(fs_r, 8, pal.pill_hover);
+            }
+            blit_icon_tinted(
+                c,
+                Rect(fs_r.0 + 6, fs_r.1 + 7, 18, 18),
+                self.icons.fullscreen.as_ref(),
+                if fs_hov { pal.text } else { pal.muted },
+            );
+            self.push_hit(fs_r, HitAction::PlayerToggleFullscreen);
+
+            let vol_r = Rect(pb.0 + pb.2 - 72, pb.1 + 6, 30, 32);
+            let vol_hov = vol_r.has(u.cursor.0, u.cursor.1);
+            if vol_hov {
+                c.rounded(vol_r, 8, pal.pill_hover);
+            }
+            let v_ico = if self.player.muted {
+                self.icons.mute.as_ref()
+            } else {
+                self.icons.volume.as_ref()
+            };
+            blit_icon_tinted(
+                c,
+                Rect(vol_r.0 + 6, vol_r.1 + 7, 18, 18),
+                v_ico,
+                if self.player.muted { DANGER } else if vol_hov { pal.text } else { pal.muted },
+            );
+            self.push_hit(vol_r, HitAction::PlayerToggleMute);
+
+            // Scrub timeline bar in between
+            let scrub_r = Rect(pb.0 + 142, pb.1 + 6, (pb.2 - 224).max(60), 32);
+            let cy = scrub_r.1 + scrub_r.3 / 2;
+            c.rounded(Rect(scrub_r.0, cy - 3, scrub_r.2, 6), 3, pal.track);
+            let frac = if item.duration_secs > 0.05 {
+                (self.player.position_secs / item.duration_secs).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let fw = ((scrub_r.2 as f32) * frac).round() as i32;
+            if fw > 0 {
+                c.rounded(Rect(scrub_r.0, cy - 3, fw.max(6), 6), 3, PRIMARY);
+            }
+            circle_f(c, (scrub_r.0 + fw) as f32, cy as f32, 7.0, PRIMARY);
+            self.push_hit(scrub_r, HitAction::PlayerSeek(scrub_r));
+
+            next_y += player_h + 12;
+        }
+
         // Bottom metadata bar or result summary
-        let bot = Rect(area.0, prev_r.1 + prev_r.3 + 14, area.2, bottom_h);
+        let bot = Rect(area.0, next_y, area.2, bottom_h);
         match &item.status {
             ItemStatus::Idle => {
-                // EXACT CompressO metadata strip: Size | Extension | Duration | Dimensions | FPS | [View Full Info]
+                // Rounded metadata bar with (i) info icon on left + vertical dividers (EXACT match to Image 2!)
+                rounded_border(c, bot, 12, 0x09090b, pal.border, 1);
+
+                let info_r = Rect(bot.0 + 12, bot.1 + (bot.3 - 28) / 2, 28, 28);
+                let info_hov = info_r.has(u.cursor.0, u.cursor.1);
+                blit_icon_tinted(
+                    c,
+                    Rect(info_r.0 + 5, info_r.1 + 5, 18, 18),
+                    self.icons.info.as_ref(),
+                    if info_hov { PRIMARY } else { pal.muted },
+                );
+                self.push_hit(info_r, HitAction::OpenFullInfo);
+
                 let mut cols: Vec<(&str, String)> = vec![
                     ("Size", format_bytes(item.original_size)),
                     ("Extension", item.extension.clone()),
@@ -1112,44 +1353,28 @@ impl CompressOApp {
                     cols.push(("Duration", format_duration(item.duration_secs)));
                 }
                 if item.width > 0 && item.height > 0 {
-                    cols.push(("Dimensions", format!("{} x {}", item.width, item.height)));
+                    cols.push(("Dimensions", format!("{} × {}", item.width, item.height)));
                 }
                 if item.fps > 0.1 {
                     cols.push(("FPS", format!("{:.0}", item.fps)));
                 }
 
-                let btn_w = 114;
-                let col_w = ((bot.2 - btn_w - 20) / cols.len().max(1) as i32).clamp(68, 122);
-                let total_w = col_w * cols.len() as i32 + btn_w + 16;
-                let mut cx = bot.0 + (bot.2 - total_w).max(0) / 2;
-                let cy = bot.1 + 8;
-
+                let start_x = bot.0 + 50;
+                let col_w = ((bot.2 - 60) / cols.len().max(1) as i32).max(60);
+                let cy = bot.1 + 9;
                 for (i, (k, v)) in cols.iter().enumerate() {
+                    let cx = start_x + i as i32 * col_w;
                     if i > 0 {
-                        c.rect(Rect(cx - 1, cy + 4, 1, 34), pal.border);
+                        c.rect(Rect(cx - 1, cy + 4, 1, 32), pal.border);
                     }
-                    c.left(Rect(cx + 10, cy, col_w - 14, 18), k, 111, pal.dim);
-                    c.left(Rect(cx + 10, cy + 20, col_w - 14, 22), v, 214, pal.text);
-                    cx += col_w;
+                    c.left(Rect(cx + 10, cy, col_w - 14, 16), k, 111, pal.dim);
+                    c.left(Rect(cx + 10, cy + 19, col_w - 14, 22), v, 214, pal.text);
                 }
-
-                let info_btn = Rect(cx + 10, cy + 6, btn_w, 32);
-                self.draw_pill(c, u, pal, info_btn, "View Full Info", false, HitAction::OpenFullInfo);
             }
             ItemStatus::Compressing { progress, speed } => {
                 let pct = (*progress * 100.0).round() as i32;
-                c.left(
-                    Rect(bot.0, bot.1 + 4, bot.2 - 120, 22),
-                    &format!("Processing... {pct}%"),
-                    214,
-                    PRIMARY,
-                );
-                c.right(
-                    Rect(bot.0 + bot.2 - 120, bot.1 + 4, 120, 22),
-                    speed,
-                    113,
-                    pal.muted,
-                );
+                c.left(Rect(bot.0, bot.1 + 4, bot.2 - 120, 22), &format!("Processing... {pct}%"), 214, PRIMARY);
+                c.right(Rect(bot.0 + bot.2 - 120, bot.1 + 4, 120, 22), speed, 113, pal.muted);
                 let bar = Rect(bot.0, bot.1 + 34, bot.2, 10);
                 c.rounded(bar, 5, pal.track);
                 let fw = ((bar.2 as f32) * progress.clamp(0.02, 1.0)).round() as i32;
@@ -1179,12 +1404,7 @@ impl CompressOApp {
                 } else {
                     format!("{:.1}% larger", -diff)
                 };
-                c.center(
-                    Rect(bot.0, bot.1 + 44, bot.2, 42),
-                    &pct_txt,
-                    230,
-                    if diff >= 0.0 { PRIMARY } else { DANGER },
-                );
+                c.center(Rect(bot.0, bot.1 + 44, bot.2, 42), &pct_txt, 230, if diff >= 0.0 { PRIMARY } else { DANGER });
                 let sub = if let Some(sp) = saved_path {
                     format!("Saved: {}", sp.file_name().unwrap_or_default().to_string_lossy())
                 } else {
@@ -1270,67 +1490,123 @@ impl CompressOApp {
         }
     }
 
-    fn draw_right_panel(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, panel: Rect) {
+    fn draw_resolution_controls(
+        &mut self,
+        u: &Ui,
+        c: &mut Canvas,
+        pal: &Palette,
+        x: i32,
+        cy: i32,
+        w: i32,
+    ) {
+        let half = (w - 12) / 2;
+        c.left(Rect(x, cy, half, 16), "Width", 111, pal.dim);
+        c.left(Rect(x + half + 12, cy, half, 16), "Height", 111, pal.dim);
+
+        let wr = Rect(x, cy + 20, half, 34);
+        let hr = Rect(x + half + 12, cy + 20, half, 34);
+
+        let w_border = if self.res_focus == ResFocus::Width { PRIMARY } else { pal.border };
+        rounded_border(c, wr, 8, 0x0b0b0e, w_border, 1);
+        let w_txt = if self.res_focus == ResFocus::Width {
+            format!("{}|", self.width_input)
+        } else {
+            self.width_input.clone()
+        };
+        c.left(Rect(wr.0 + 12, wr.1, wr.2 - 32, wr.3), &w_txt, 213, pal.text);
+        draw_chevron_down(c, wr.0 + wr.2 - 14, wr.1 + 17, pal.dim);
+        self.push_hit(Rect(wr.0, wr.1, wr.2 - 24, wr.3), HitAction::FocusResWidth);
+        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1, 24, wr.3 / 2), HitAction::StepResWidth(16));
+        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1 + wr.3 / 2, 24, wr.3 / 2), HitAction::StepResWidth(-16));
+
+        let h_border = if self.res_focus == ResFocus::Height { PRIMARY } else { pal.border };
+        rounded_border(c, hr, 8, 0x0b0b0e, h_border, 1);
+        let h_txt = if self.res_focus == ResFocus::Height {
+            format!("{}|", self.height_input)
+        } else {
+            self.height_input.clone()
+        };
+        c.left(Rect(hr.0 + 12, hr.1, hr.2 - 32, hr.3), &h_txt, 213, pal.text);
+        draw_chevron_down(c, hr.0 + hr.2 - 14, hr.1 + 17, pal.dim);
+        self.push_hit(Rect(hr.0, hr.1, hr.2 - 24, hr.3), HitAction::FocusResHeight);
+        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1, 24, hr.3 / 2), HitAction::StepResHeight(16));
+        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1 + hr.3 / 2, 24, hr.3 / 2), HitAction::StepResHeight(-16));
+
+        // 480p 720p 1080p 2K 4K pills
+        let pw = (w - 24) / 5;
+        for (i, p) in ResolutionPreset::ALL.iter().enumerate() {
+            let active = self.settings.custom_height == p.height();
+            self.draw_pill(
+                c,
+                u,
+                pal,
+                Rect(x + i as i32 * (pw + 6), cy + 62, pw, 28),
+                p.label(),
+                active,
+                HitAction::SetResolutionPreset(*p),
+            );
+        }
+    }
+
+    fn draw_right_panel(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, panel: Rect, dt: f32) {
         let x = panel.0 + 18;
         let w = panel.2 - 36;
         let mut y = panel.1 + 16;
 
-        // "Output Settings" — "Output" bright white, "Settings" muted gray (1-to-1!)
-        c.left(Rect(x, y, 76, 26), "Output", 218, pal.text);
-        let ow = c.width("Output", 218);
-        c.left(Rect(x + ow + 6, y, 120, 26), "Settings", 118, pal.muted);
-        y += 32;
+        c.left(Rect(x, y, w, 26), "Output Settings", 218, pal.text);
+        y += 30;
 
-        // "Preset:" dropdown box (1-to-1!)
-        c.left(Rect(x, y, w, 18), "Preset:", 112, pal.dim);
-        y += 22;
+        c.left(Rect(x, y, w, 16), "Preset", 111, pal.dim);
+        y += 20;
         let preset_r = Rect(x, y, w, 36);
         let phov = preset_r.has(u.cursor.0, u.cursor.1);
-        rounded_border(
-            c,
-            preset_r,
-            10,
-            pal.bg,
-            if phov { pal.border_hover } else { pal.border },
-            1,
-        );
-        c.left(Rect(preset_r.0 + 14, preset_r.1, preset_r.2 - 40, preset_r.3), self.settings.preset.label(), 214, pal.text);
+        rounded_border(c, preset_r, 9, pal.bg, if phov { pal.border_hover } else { pal.border }, 1);
+        c.left(Rect(preset_r.0 + 14, preset_r.1, preset_r.2 - 38, preset_r.3), self.settings.preset.label(), 214, pal.text);
         draw_chevron_down(c, preset_r.0 + preset_r.2 - 18, preset_r.1 + 18, pal.muted);
         self.push_hit(preset_r, HitAction::CyclePreset);
-        y += 48;
+        y += 46;
 
-        // Segmented Tabs: [Video | Audio | Others] (or Image | Others, Audio | Others)
+        // Icon + Label tabs with smooth animated orange underline (EXACT match to Image 2!)
         let kind = self.active_kind();
-        let tab_bar = Rect(x, y, w, 36);
-        rounded_border(c, tab_bar, 10, 0x0a0a0c, pal.border, 1);
-        let tabs: Vec<(&str, SettingsTab)> = match kind {
+        let tab_h = 34;
+        let tabs: Vec<(&str, SettingsTab, Option<PreviewBitmap>)> = match kind {
             MediaKind::Video => vec![
-                ("Video", SettingsTab::Primary),
-                ("Audio", SettingsTab::Audio),
-                ("Others", SettingsTab::Others),
+                ("Video", SettingsTab::Primary, self.icons.video.clone()),
+                ("Audio", SettingsTab::Audio, self.icons.audio.clone()),
+                ("Others", SettingsTab::Others, self.icons.others.clone()),
             ],
             MediaKind::Image => vec![
-                ("Image", SettingsTab::Primary),
-                ("Others", SettingsTab::Others),
+                ("Image", SettingsTab::Primary, self.icons.image.clone()),
+                ("Others", SettingsTab::Others, self.icons.others.clone()),
             ],
             MediaKind::Audio => vec![
-                ("Audio", SettingsTab::Primary),
-                ("Others", SettingsTab::Others),
+                ("Audio", SettingsTab::Primary, self.icons.audio.clone()),
+                ("Others", SettingsTab::Others, self.icons.others.clone()),
             ],
         };
-        let tw = (tab_bar.2 - 8) / tabs.len() as i32;
-        for (i, (lbl, tab)) in tabs.iter().enumerate() {
-            let tr = Rect(tab_bar.0 + 4 + i as i32 * tw, tab_bar.1 + 4, tw, tab_bar.3 - 8);
+        let tw = w / tabs.len() as i32;
+        let mut active_idx = 0usize;
+        for (i, (lbl, tab, ico)) in tabs.iter().enumerate() {
+            let tr = Rect(x + i as i32 * tw, y, tw, tab_h);
             let active = self.settings_tab == *tab;
             if active {
-                rounded_border(c, tr, 8, 0x26262a, 0x38383f, 1);
+                active_idx = i;
             }
-            c.center(tr, lbl, if active { 213 } else { 113 }, if active { pal.text } else { pal.muted });
+            let col = if active { pal.text } else { pal.muted };
+            let txt_w = c.width(lbl, 113);
+            let group_w = 16 + 6 + txt_w;
+            let gx = tr.0 + (tr.2 - group_w) / 2;
+            blit_icon_tinted(c, Rect(gx, tr.1 + 9, 15, 15), ico.as_ref(), col);
+            c.left(Rect(gx + 21, tr.1, txt_w + 6, tr.3), lbl, if active { 213 } else { 113 }, col);
             self.push_hit(tr, HitAction::SetSettingsTab(*tab));
         }
-        y += 48;
+        c.rect(Rect(x, y + tab_h, w, 1), pal.border);
+        let tab_anim = self.anim_val("tab_pos", active_idx as f32, dt);
+        let ul_x = x + (tab_anim * tw as f32).round() as i32;
+        c.rounded(Rect(ul_x + 4, y + tab_h - 2, tw - 8, 3), 1, PRIMARY);
+        y += tab_h + 12;
 
-        // Scrollable content area above the bottom CTA button
+        // Scrollable content area
         let cta_y = panel.1 + panel.3 - 60;
         let content_top = y;
         let content_bottom = cta_y - 12;
@@ -1339,22 +1615,20 @@ impl CompressOApp {
         match self.settings_tab {
             SettingsTab::Primary => match kind {
                 MediaKind::Video => {
-                    // Quality / Target Size inner box (exact 1-to-1 match!)
-                    let box_h = if self.settings.use_target_size { 132 } else { 166 };
+                    let box_h = if self.settings.use_target_size { 118 } else { 148 };
                     let qbox = Rect(x, cy, w, box_h);
                     if qbox.1 + qbox.3 > content_top && qbox.1 < content_bottom {
-                        rounded_border(c, qbox, 12, pal.bg, pal.border, 1);
-                        // Centered 2-tab pill switcher: Quality | Target Size
+                        rounded_border(c, qbox, 12, 0x09090b, pal.border, 1);
                         let sw_w = 196.min(w - 24);
-                        let sw_r = Rect(qbox.0 + (qbox.2 - sw_w) / 2, qbox.1 + 12, sw_w, 30);
-                        rounded_border(c, sw_r, 15, 0x0e0e11, pal.border, 1);
+                        let sw_r = Rect(qbox.0 + (qbox.2 - sw_w) / 2, qbox.1 + 10, sw_w, 28);
+                        rounded_border(c, sw_r, 14, 0x111115, pal.border, 1);
                         let half = (sw_w - 6) / 2;
                         let q_tab = Rect(sw_r.0 + 3, sw_r.1 + 3, half, sw_r.3 - 6);
                         let t_tab = Rect(sw_r.0 + 3 + half, sw_r.1 + 3, half, sw_r.3 - 6);
                         if !self.settings.use_target_size {
-                            rounded_border(c, q_tab, 12, 0x26262a, 0x38383f, 1);
+                            c.rounded(q_tab, 11, 0x26262c);
                         } else {
-                            rounded_border(c, t_tab, 12, 0x26262a, 0x38383f, 1);
+                            c.rounded(t_tab, 11, 0x26262c);
                         }
                         c.center(q_tab, "Quality", 112, if !self.settings.use_target_size { pal.text } else { pal.muted });
                         c.center(t_tab, "Target Size", 112, if self.settings.use_target_size { pal.text } else { pal.muted });
@@ -1363,55 +1637,35 @@ impl CompressOApp {
 
                         if !self.settings.use_target_size {
                             self.draw_left_toggle(
-                                c,
-                                u,
-                                pal,
-                                Rect(qbox.0 + 14, qbox.1 + 52, qbox.2 - 28, 28),
-                                "Lossless Compression",
-                                self.settings.lossless,
-                                HitAction::ToggleLossless,
+                                c, u, pal,
+                                Rect(qbox.0 + 14, qbox.1 + 48, qbox.2 - 28, 26),
+                                "sw_lossless", "Lossless Compression",
+                                self.settings.lossless, dt, HitAction::ToggleLossless,
                             );
-                            let sl_r = Rect(qbox.0 + 14, qbox.1 + 92, qbox.2 - 28, 36);
+                            let sl_r = Rect(qbox.0 + 14, qbox.1 + 82, qbox.2 - 28, 28);
                             let t = self.settings.video_quality_pct as f32 / 100.0;
-                            self.draw_chunky_slider(
-                                c,
-                                pal,
-                                sl_r,
-                                t,
-                                "Quality",
-                                &format!("{}%", self.settings.video_quality_pct),
-                                HitAction::QualitySlider(sl_r),
-                            );
-                            let lbl_y = qbox.1 + 134;
-                            c.left(Rect(sl_r.0, lbl_y, 60, 18), "Low", 111, pal.dim);
-                            c.center(Rect(sl_r.0, lbl_y, sl_r.2, 18), "Medium", 111, pal.dim);
-                            c.right(Rect(sl_r.0 + sl_r.2 - 60, lbl_y, 60, 18), "High", 111, pal.dim);
+                            self.draw_quality_slider(c, pal, sl_r, t, "Quality", &format!("{}%", self.settings.video_quality_pct), HitAction::QualitySlider(sl_r));
+                            let ly = qbox.1 + 116;
+                            c.left(Rect(sl_r.0, ly, 60, 18), "Low", 111, pal.dim);
+                            c.center(Rect(sl_r.0, ly, sl_r.2, 18), "Medium", 111, pal.dim);
+                            c.right(Rect(sl_r.0 + sl_r.2 - 60, ly, 60, 18), "High", 111, pal.dim);
                         } else {
-                            let sl_r = Rect(qbox.0 + 14, qbox.1 + 58, qbox.2 - 28, 36);
+                            let sl_r = Rect(qbox.0 + 14, qbox.1 + 52, qbox.2 - 28, 28);
                             let t = (self.settings.video_target_mb.saturating_sub(1)) as f32 / 99.0;
-                            self.draw_chunky_slider(
-                                c,
-                                pal,
-                                sl_r,
-                                t,
-                                "Target Size",
-                                &format!("{} MB", self.settings.video_target_mb),
-                                HitAction::TargetSlider(sl_r),
-                            );
-                            let lbl_y = qbox.1 + 100;
-                            c.left(Rect(sl_r.0, lbl_y, 60, 18), "1 MB", 111, pal.dim);
-                            c.center(Rect(sl_r.0, lbl_y, sl_r.2, 18), "50 MB", 111, pal.dim);
-                            c.right(Rect(sl_r.0 + sl_r.2 - 60, lbl_y, 60, 18), "100 MB", 111, pal.dim);
+                            self.draw_quality_slider(c, pal, sl_r, t, "Target", &format!("{} MB", self.settings.video_target_mb), HitAction::TargetSlider(sl_r));
+                            let ly = qbox.1 + 88;
+                            c.left(Rect(sl_r.0, ly, 60, 18), "1 MB", 111, pal.dim);
+                            c.center(Rect(sl_r.0, ly, sl_r.2, 18), "50 MB", 111, pal.dim);
+                            c.right(Rect(sl_r.0 + sl_r.2 - 60, ly, 60, 18), "100 MB", 111, pal.dim);
                         }
                     }
-                    cy += box_h + 12;
+                    cy += box_h + 10;
 
-                    // Collapsible left-toggle accordion rows matching original CompressO 1-to-1!
                     // 1. Codec
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Codec", self.settings.enable_codec, HitAction::ToggleSectionCodec);
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_codec", "Codec", self.settings.enable_codec, dt, HitAction::ToggleSectionCodec);
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_codec {
                         if cy >= content_top && cy + 68 <= content_bottom {
                             let cw = (w - 18) / 4;
@@ -1425,89 +1679,42 @@ impl CompressOApp {
                         }
                         cy += 68;
                     }
-                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
-                    cy += 8;
+                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a20); }
+                    cy += 6;
 
                     // 2. HDR Boost
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "HDR Boost", self.settings.enable_hdr_boost, HitAction::ToggleSectionHdr);
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_hdr", "HDR Boost", self.settings.enable_hdr_boost, dt, HitAction::ToggleSectionHdr);
                     }
-                    cy += 38;
-                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
-                    cy += 8;
+                    cy += 36;
+                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a20); }
+                    cy += 6;
 
-                    // 3. Resolution (with Custom Width/Height synced by aspect ratio + 480p..4k presets + Reset!)
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 34), "Resolution", self.settings.enable_resolution, HitAction::ToggleSectionResolution);
+                    // 3. Resolution
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 32), "sw_res", "Resolution", self.settings.enable_resolution, dt, HitAction::ToggleSectionResolution);
                         if self.settings.enable_resolution {
-                            let rst_r = Rect(x + w - 28, cy + 3, 28, 28);
+                            let rst_r = Rect(x + w - 28, cy + 2, 28, 28);
                             let hov = rst_r.has(u.cursor.0, u.cursor.1);
-                            draw_reset_icon(c, rst_r.0 + 14, rst_r.1 + 14, if hov { pal.text } else { pal.muted });
+                            blit_icon_tinted(c, Rect(rst_r.0 + 6, rst_r.1 + 6, 16, 16), self.icons.reset.as_ref(), if hov { pal.text } else { pal.muted });
                             self.push_hit(rst_r, HitAction::ResetResolution);
                         }
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_resolution {
                         if cy >= content_top - 10 && cy + 96 <= content_bottom {
-                            let half = (w - 12) / 2;
-                            // Width label & input
-                            c.left(Rect(x, cy, half, 16), "Width", 111, pal.dim);
-                            c.left(Rect(x + half + 12, cy, half, 16), "Height", 111, pal.dim);
-
-                            let wr = Rect(x, cy + 20, half, 34);
-                            let hr = Rect(x + half + 12, cy + 20, half, 34);
-
-                            let w_border = if self.res_focus == ResFocus::Width { PRIMARY } else { pal.border };
-                            rounded_border(c, wr, 8, 0x0b0b0e, w_border, 1);
-                            let w_txt = if self.res_focus == ResFocus::Width {
-                                format!("{}|", self.width_input)
-                            } else {
-                                self.width_input.clone()
-                            };
-                            c.left(Rect(wr.0 + 12, wr.1, wr.2 - 34, wr.3), &w_txt, 213, pal.text);
-                            draw_updown_chevrons(c, wr.0 + wr.2 - 14, wr.1 + 17, pal.dim);
-                            self.push_hit(Rect(wr.0, wr.1, wr.2 - 24, wr.3), HitAction::FocusResWidth);
-                            self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1, 24, wr.3 / 2), HitAction::StepResWidth(16));
-                            self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1 + wr.3 / 2, 24, wr.3 / 2), HitAction::StepResWidth(-16));
-
-                            let h_border = if self.res_focus == ResFocus::Height { PRIMARY } else { pal.border };
-                            rounded_border(c, hr, 8, 0x0b0b0e, h_border, 1);
-                            let h_txt = if self.res_focus == ResFocus::Height {
-                                format!("{}|", self.height_input)
-                            } else {
-                                self.height_input.clone()
-                            };
-                            c.left(Rect(hr.0 + 12, hr.1, hr.2 - 34, hr.3), &h_txt, 213, pal.text);
-                            draw_updown_chevrons(c, hr.0 + hr.2 - 14, hr.1 + 17, pal.dim);
-                            self.push_hit(Rect(hr.0, hr.1, hr.2 - 24, hr.3), HitAction::FocusResHeight);
-                            self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1, 24, hr.3 / 2), HitAction::StepResHeight(16));
-                            self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1 + hr.3 / 2, 24, hr.3 / 2), HitAction::StepResHeight(-16));
-
-                            // Presets: 480p 720p 1080p 2k 4k
-                            let pw = (w - 24) / 5;
-                            for (i, p) in ResolutionPreset::ALL.iter().enumerate() {
-                                let active = self.settings.custom_height == p.height();
-                                self.draw_pill(
-                                    c,
-                                    u,
-                                    pal,
-                                    Rect(x + i as i32 * (pw + 6), cy + 62, pw, 28),
-                                    p.label(),
-                                    active,
-                                    HitAction::SetResolutionPreset(*p),
-                                );
-                            }
+                            self.draw_resolution_controls(u, c, pal, x, cy, w);
                         }
                         cy += 98;
                     }
-                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
-                    cy += 8;
+                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a20); }
+                    cy += 6;
 
                     // 4. Transform
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Transform", self.settings.enable_transform, HitAction::ToggleSectionTransform);
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_tr", "Transform", self.settings.enable_transform, dt, HitAction::ToggleSectionTransform);
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_transform {
                         if cy >= content_top && cy + 34 <= content_bottom {
                             let tw = (w - 24) / 5;
@@ -1517,14 +1724,14 @@ impl CompressOApp {
                         }
                         cy += 36;
                     }
-                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
-                    cy += 8;
+                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a20); }
+                    cy += 6;
 
                     // 5. Trim
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Trim", self.settings.enable_trim, HitAction::ToggleSectionTrim);
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_trim", "Trim", self.settings.enable_trim, dt, HitAction::ToggleSectionTrim);
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_trim {
                         if cy >= content_top && cy + 34 <= content_bottom {
                             let presets = [("Full", 0, 100), ("First 50%", 0, 50), ("Middle", 25, 75), ("Last 50%", 50, 100)];
@@ -1536,14 +1743,14 @@ impl CompressOApp {
                         }
                         cy += 36;
                     }
-                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a1e); }
-                    cy += 8;
+                    if cy >= content_top && cy <= content_bottom { c.rect(Rect(x, cy, w, 1), 0x1a1a20); }
+                    cy += 6;
 
                     // 6. Speed
-                    if cy >= content_top - 10 && cy + 36 <= content_bottom {
-                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Speed", self.settings.enable_speed, HitAction::ToggleSectionSpeed);
+                    if cy >= content_top - 10 && cy + 34 <= content_bottom {
+                        self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_spd", "Speed", self.settings.enable_speed, dt, HitAction::ToggleSectionSpeed);
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_speed {
                         if cy >= content_top && cy + 34 <= content_bottom {
                             let sw = (w - 24) / 5;
@@ -1555,37 +1762,33 @@ impl CompressOApp {
                     }
                 }
                 MediaKind::Image => {
-                    let box_h = 136;
+                    let box_h = 118;
                     let qbox = Rect(x, cy, w, box_h);
-                    rounded_border(c, qbox, 12, pal.bg, pal.border, 1);
+                    rounded_border(c, qbox, 12, 0x09090b, pal.border, 1);
                     let sw_w = 196.min(w - 24);
-                    let sw_r = Rect(qbox.0 + (qbox.2 - sw_w) / 2, qbox.1 + 12, sw_w, 30);
-                    rounded_border(c, sw_r, 15, 0x0e0e11, pal.border, 1);
+                    let sw_r = Rect(qbox.0 + (qbox.2 - sw_w) / 2, qbox.1 + 10, sw_w, 28);
+                    rounded_border(c, sw_r, 14, 0x111115, pal.border, 1);
                     let half = (sw_w - 6) / 2;
                     let q_tab = Rect(sw_r.0 + 3, sw_r.1 + 3, half, sw_r.3 - 6);
                     let t_tab = Rect(sw_r.0 + 3 + half, sw_r.1 + 3, half, sw_r.3 - 6);
-                    if !self.settings.use_target_size {
-                        rounded_border(c, q_tab, 12, 0x26262a, 0x38383f, 1);
-                    } else {
-                        rounded_border(c, t_tab, 12, 0x26262a, 0x38383f, 1);
-                    }
+                    if !self.settings.use_target_size { c.rounded(q_tab, 11, 0x26262c); } else { c.rounded(t_tab, 11, 0x26262c); }
                     c.center(q_tab, "Quality", 112, if !self.settings.use_target_size { pal.text } else { pal.muted });
                     c.center(t_tab, "Target Size", 112, if self.settings.use_target_size { pal.text } else { pal.muted });
                     self.push_hit(q_tab, HitAction::SetQualityMode(false));
                     self.push_hit(t_tab, HitAction::SetQualityMode(true));
 
-                    let sl_r = Rect(qbox.0 + 14, qbox.1 + 58, qbox.2 - 28, 36);
+                    let sl_r = Rect(qbox.0 + 14, qbox.1 + 52, qbox.2 - 28, 28);
                     if !self.settings.use_target_size {
                         let t = self.settings.image_quality as f32 / 100.0;
-                        self.draw_chunky_slider(c, pal, sl_r, t, "Quality", &format!("{}%", self.settings.image_quality), HitAction::QualitySlider(sl_r));
-                        c.left(Rect(sl_r.0, qbox.1 + 102, 60, 18), "Low", 111, pal.dim);
-                        c.center(Rect(sl_r.0, qbox.1 + 102, sl_r.2, 18), "Medium", 111, pal.dim);
-                        c.right(Rect(sl_r.0 + sl_r.2 - 60, qbox.1 + 102, 60, 18), "High", 111, pal.dim);
+                        self.draw_quality_slider(c, pal, sl_r, t, "Quality", &format!("{}%", self.settings.image_quality), HitAction::QualitySlider(sl_r));
+                        c.left(Rect(sl_r.0, qbox.1 + 88, 60, 18), "Low", 111, pal.dim);
+                        c.center(Rect(sl_r.0, qbox.1 + 88, sl_r.2, 18), "Medium", 111, pal.dim);
+                        c.right(Rect(sl_r.0 + sl_r.2 - 60, qbox.1 + 88, 60, 18), "High", 111, pal.dim);
                     } else {
                         let t = (self.settings.image_target_kb.saturating_sub(25)) as f32 / 1975.0;
-                        self.draw_chunky_slider(c, pal, sl_r, t, "Target Size", &format!("{} KB", self.settings.image_target_kb), HitAction::TargetSlider(sl_r));
+                        self.draw_quality_slider(c, pal, sl_r, t, "Target", &format!("{} KB", self.settings.image_target_kb), HitAction::TargetSlider(sl_r));
                     }
-                    cy += box_h + 18;
+                    cy += box_h + 16;
 
                     c.left(Rect(x, cy, w, 18), "Output Format", 112, pal.dim);
                     cy += 22;
@@ -1595,42 +1798,16 @@ impl CompressOApp {
                     }
                     cy += 44;
 
-                    // Custom Resolution for Images too (synced by aspect ratio!)
-                    self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 34), "Resolution", self.settings.enable_resolution, HitAction::ToggleSectionResolution);
+                    self.draw_left_toggle(c, u, pal, Rect(x, cy, w - 34, 32), "sw_res_img", "Resolution", self.settings.enable_resolution, dt, HitAction::ToggleSectionResolution);
                     if self.settings.enable_resolution {
-                        let rst_r = Rect(x + w - 28, cy + 3, 28, 28);
+                        let rst_r = Rect(x + w - 28, cy + 2, 28, 28);
                         let hov = rst_r.has(u.cursor.0, u.cursor.1);
-                        draw_reset_icon(c, rst_r.0 + 14, rst_r.1 + 14, if hov { pal.text } else { pal.muted });
+                        blit_icon_tinted(c, Rect(rst_r.0 + 6, rst_r.1 + 6, 16, 16), self.icons.reset.as_ref(), if hov { pal.text } else { pal.muted });
                         self.push_hit(rst_r, HitAction::ResetResolution);
                     }
-                    cy += 38;
+                    cy += 36;
                     if self.settings.enable_resolution {
-                        let half = (w - 12) / 2;
-                        c.left(Rect(x, cy, half, 16), "Width", 111, pal.dim);
-                        c.left(Rect(x + half + 12, cy, half, 16), "Height", 111, pal.dim);
-                        let wr = Rect(x, cy + 20, half, 34);
-                        let hr = Rect(x + half + 12, cy + 20, half, 34);
-                        rounded_border(c, wr, 8, 0x0b0b0e, if self.res_focus == ResFocus::Width { PRIMARY } else { pal.border }, 1);
-                        let w_txt = if self.res_focus == ResFocus::Width { format!("{}|", self.width_input) } else { self.width_input.clone() };
-                        c.left(Rect(wr.0 + 12, wr.1, wr.2 - 34, wr.3), &w_txt, 213, pal.text);
-                        draw_updown_chevrons(c, wr.0 + wr.2 - 14, wr.1 + 17, pal.dim);
-                        self.push_hit(Rect(wr.0, wr.1, wr.2 - 24, wr.3), HitAction::FocusResWidth);
-                        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1, 24, wr.3 / 2), HitAction::StepResWidth(16));
-                        self.push_hit(Rect(wr.0 + wr.2 - 24, wr.1 + wr.3 / 2, 24, wr.3 / 2), HitAction::StepResWidth(-16));
-
-                        rounded_border(c, hr, 8, 0x0b0b0e, if self.res_focus == ResFocus::Height { PRIMARY } else { pal.border }, 1);
-                        let h_txt = if self.res_focus == ResFocus::Height { format!("{}|", self.height_input) } else { self.height_input.clone() };
-                        c.left(Rect(hr.0 + 12, hr.1, hr.2 - 34, hr.3), &h_txt, 213, pal.text);
-                        draw_updown_chevrons(c, hr.0 + hr.2 - 14, hr.1 + 17, pal.dim);
-                        self.push_hit(Rect(hr.0, hr.1, hr.2 - 24, hr.3), HitAction::FocusResHeight);
-                        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1, 24, hr.3 / 2), HitAction::StepResHeight(16));
-                        self.push_hit(Rect(hr.0 + hr.2 - 24, hr.1 + hr.3 / 2, 24, hr.3 / 2), HitAction::StepResHeight(-16));
-
-                        let pw = (w - 24) / 5;
-                        for (i, p) in ResolutionPreset::ALL.iter().enumerate() {
-                            let active = self.settings.custom_height == p.height();
-                            self.draw_pill(c, u, pal, Rect(x + i as i32 * (pw + 6), cy + 62, pw, 28), p.label(), active, HitAction::SetResolutionPreset(*p));
-                        }
+                        self.draw_resolution_controls(u, c, pal, x, cy, w);
                         cy += 98;
                     }
                 }
@@ -1676,12 +1853,12 @@ impl CompressOApp {
                 cy += 44;
             }
             SettingsTab::Others => {
-                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Strip Metadata / EXIF", self.settings.strip_metadata, HitAction::ToggleStripMeta);
-                cy += 42;
-                c.rect(Rect(x, cy, w, 1), 0x1a1a1e);
-                cy += 10;
-                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), "Frame Rate (FPS)", self.enable_fps_section, HitAction::ToggleSectionFps);
+                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_meta", "Strip Metadata / EXIF", self.settings.strip_metadata, dt, HitAction::ToggleStripMeta);
                 cy += 40;
+                c.rect(Rect(x, cy, w, 1), 0x1a1a20);
+                cy += 8;
+                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_fps", "Frame Rate (FPS)", self.enable_fps_section, dt, HitAction::ToggleSectionFps);
+                cy += 38;
                 if self.enable_fps_section {
                     let cw = (w - 18) / 4;
                     for (i, fps) in FpsOption::ALL.iter().enumerate() {
@@ -1689,10 +1866,10 @@ impl CompressOApp {
                     }
                     cy += 38;
                 }
-                c.rect(Rect(x, cy, w, 1), 0x1a1a1e);
-                cy += 10;
+                c.rect(Rect(x, cy, w, 1), 0x1a1a20);
+                cy += 8;
                 let hw_lbl = if self.hw.any() { "GPU Hardware Encoder (NVENC)" } else { "GPU Hardware Encoder (Auto)" };
-                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 34), hw_lbl, self.settings.hardware_accel, HitAction::ToggleHwAccel);
+                self.draw_left_toggle(c, u, pal, Rect(x, cy, w, 32), "sw_hw", hw_lbl, self.settings.hardware_accel, dt, HitAction::ToggleHwAccel);
                 cy += 40;
             }
         }
@@ -1700,7 +1877,7 @@ impl CompressOApp {
         let max_scroll = (total_content_h - (content_bottom - content_top)).max(0);
         self.scroll_right = self.scroll_right.clamp(0, max_scroll);
 
-        // Bottom CTA button pinned cleanly — exact CompressO "Process" button (white bold on #FF8400)!
+        // Bottom CTA button: Orange "[▷ Process]" with smooth hover glow!
         if self.is_compressing {
             let r = Rect(x, cta_y, w, 44);
             let hov = r.has(u.cursor.0, u.cursor.1);
@@ -1724,18 +1901,22 @@ impl CompressOApp {
         } else {
             let r = Rect(x, cta_y, w, 44);
             let hov = r.has(u.cursor.0, u.cursor.1);
-            c.rounded(r, 10, if hov { PRIMARY_HOVER } else { PRIMARY });
+            let pt = self.anim_val("proc_hov", if hov { 1.0 } else { 0.0 }, dt);
+            c.rounded(r, 10, lerp_color(PRIMARY, PRIMARY_HOVER, pt));
             let label = if self.items.len() > 1 {
                 format!("Process ({})", self.items.len())
             } else {
                 "Process".into()
             };
-            c.center(r, &label, 215, 0xffffff);
+            let tw = c.width(&label, 215);
+            let gx = r.0 + (r.2 - (18 + 8 + tw)) / 2;
+            blit_icon_tinted(c, Rect(gx, r.1 + 13, 18, 18), self.icons.play_outline.as_ref(), 0xffffff);
+            c.left(Rect(gx + 26, r.1, tw + 8, r.3), &label, 215, 0xffffff);
             self.push_hit(r, HitAction::StartCompression);
         }
     }
 
-    fn draw_modal(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette) {
+    fn draw_modal(&mut self, u: &Ui, c: &mut Canvas, pal: &Palette, dt: f32) {
         if self.modal == Modal::None {
             return;
         }
@@ -1768,8 +1949,8 @@ impl CompressOApp {
                         ("Path", item.path.to_string_lossy().into_owned()),
                         ("Type / Extension", format!("{} (.{})", item.kind.label(), item.extension)),
                         ("File Size", format_bytes(item.original_size)),
-                        ("Stored Dimensions", format!("{} x {}", item.width, item.height)),
-                        ("Display Dimensions", format!("{} x {}", item.display_width, item.display_height)),
+                        ("Stored Dimensions", format!("{} × {}", item.width, item.height)),
+                        ("Display Dimensions", format!("{} × {}", item.display_width, item.display_height)),
                         ("Video / Image Codec", if item.codec.is_empty() { "-".into() } else { item.codec.to_uppercase() }),
                         ("Audio Codec", if item.audio_codec.is_empty() { "-".into() } else { item.audio_codec.to_uppercase() }),
                         ("Duration", if item.duration_secs > 0.05 { format_duration(item.duration_secs) } else { "-".into() }),
@@ -1784,11 +1965,11 @@ impl CompressOApp {
                 }
             }
             Modal::Settings => {
-                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "Dark Mode (OLED Black)", self.cfg.theme == Theme::Dark, HitAction::ToggleTheme);
+                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "m_theme", "Dark Mode (OLED Black)", self.cfg.theme == Theme::Dark, dt, HitAction::ToggleTheme);
                 y += 42;
-                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "Hardware Acceleration (NVENC / VAAPI)", self.cfg.hardware_accel, HitAction::ToggleHwAccel);
+                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "m_hw", "Hardware Acceleration (NVENC / VAAPI)", self.cfg.hardware_accel, dt, HitAction::ToggleHwAccel);
                 y += 42;
-                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "Strip EXIF & Metadata by default", self.cfg.strip_metadata, HitAction::ToggleStripMeta);
+                self.draw_left_toggle(c, u, pal, Rect(x, y, w, 32), "m_meta", "Strip EXIF & Metadata by default", self.cfg.strip_metadata, dt, HitAction::ToggleStripMeta);
                 y += 46;
 
                 let threads_lbl = if self.cfg.cpu_threads == 0 {
@@ -1803,23 +1984,13 @@ impl CompressOApp {
                 y += 26;
                 c.left(Rect(x, y, w, 20), "Rust + Wayland Direct (zero-engine)  ·  No WebKit / No GTK", 112, pal.muted);
                 y += 22;
-                c.left(
-                    Rect(x, y, w, 20),
-                    &format!("Cold Startup: {:.2} ms  ·  Output Suffix: {}", self.startup_ms, self.cfg.output_suffix),
-                    112,
-                    pal.dim,
-                );
+                c.left(Rect(x, y, w, 20), &format!("Cold Startup: {:.2} ms  ·  Output Suffix: {}", self.startup_ms, self.cfg.output_suffix), 112, pal.dim);
             }
             Modal::History => {
                 c.left(
                     Rect(x, y, w - 90, 22),
-                    &format!(
-                        "{} files compressed  ·  Total saved: {}",
-                        self.history.entries.len(),
-                        format_bytes(self.history.total_saved())
-                    ),
-                    113,
-                    PRIMARY,
+                    &format!("{} files compressed  ·  Total saved: {}", self.history.entries.len(), format_bytes(self.history.total_saved())),
+                    113, PRIMARY,
                 );
                 self.draw_pill(c, u, pal, Rect(x + w - 76, y - 4, 76, 26), "Clear", false, HitAction::ClearHistory);
                 y += 34;
@@ -1831,28 +2002,14 @@ impl CompressOApp {
                         let rr = Rect(x, y, w, 44);
                         rounded_border(c, rr, 8, pal.bg, pal.border, 1);
                         c.left(Rect(rr.0 + 12, rr.1 + 4, rr.2 - 150, 20), &e.file_name, 213, pal.text);
-                        c.left(
-                            Rect(rr.0 + 12, rr.1 + 22, rr.2 - 150, 18),
-                            &format!("{}  ->  {}", format_bytes(e.original_bytes), format_bytes(e.compressed_bytes)),
-                            111,
-                            pal.muted,
-                        );
+                        c.left(Rect(rr.0 + 12, rr.1 + 22, rr.2 - 150, 18), &format!("{}  ->  {}", format_bytes(e.original_bytes), format_bytes(e.compressed_bytes)), 111, pal.muted);
                         let saved_pct = if e.original_bytes > 0 {
-                            ((e.original_bytes as f64 - e.compressed_bytes as f64) * 100.0)
-                                / e.original_bytes as f64
+                            ((e.original_bytes as f64 - e.compressed_bytes as f64) * 100.0) / e.original_bytes as f64
                         } else {
                             0.0
                         };
-                        c.right(
-                            Rect(rr.0 + rr.2 - 126, rr.1 + 10, 114, 24),
-                            &format!("-{:.0}%", saved_pct.max(0.0)),
-                            213,
-                            SUCCESS,
-                        );
-                        self.hits.push(Hit {
-                            rect: rr,
-                            action: HitAction::OpenHistoryPath(i),
-                        });
+                        c.right(Rect(rr.0 + rr.2 - 126, rr.1 + 10, 114, 24), &format!("-{:.0}%", saved_pct.max(0.0)), 213, SUCCESS);
+                        self.hits.push(Hit { rect: rr, action: HitAction::OpenHistoryPath(i) });
                         y += 50;
                     }
                 }
@@ -1862,13 +2019,20 @@ impl CompressOApp {
     }
 }
 
+fn format_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m}:{s:02}")
+}
+
 impl App for CompressOApp {
     fn media_window(&self) -> bool {
         true
     }
 
     fn inhibit_idle(&self) -> bool {
-        self.is_compressing
+        self.is_compressing || self.player.playing
     }
 
     fn drop_files(&mut self, u: &mut Ui, uris: String) {
@@ -1913,8 +2077,7 @@ impl App for CompressOApp {
                 self.dragging_slider = None;
             }
             Input::Wheel(delta) => {
-                // Scroll whichever column the cursor is over
-                let right_w = (u.width * 31 / 100).clamp(320, 390);
+                let right_w = (u.width * 33 / 100).clamp(330, 400);
                 if u.cursor.0 >= u.width - right_w - 20 {
                     self.scroll_right = (self.scroll_right - delta * 24).max(0);
                 } else {
@@ -1932,14 +2095,12 @@ impl App for CompressOApp {
             Input::Key(code, text) => {
                 if self.res_focus != ResFocus::None {
                     if code == 1 || code == 28 {
-                        // Escape or Enter commits & unfocuses
                         self.res_focus = ResFocus::None;
                         self.width_input = self.settings.custom_width.to_string();
                         self.height_input = self.settings.custom_height.to_string();
                         u.dirty();
                         return;
                     } else if code == 15 {
-                        // Tab toggles between Width and Height
                         self.res_focus = match self.res_focus {
                             ResFocus::Width => ResFocus::Height,
                             ResFocus::Height => ResFocus::Width,
@@ -1948,22 +2109,17 @@ impl App for CompressOApp {
                         u.dirty();
                         return;
                     } else if code == 14 {
-                        // Backspace
                         match self.res_focus {
                             ResFocus::Width => {
                                 self.width_input.pop();
                                 if let Ok(v) = self.width_input.parse::<u32>() {
-                                    if v >= 16 {
-                                        self.set_width_and_sync(v, false);
-                                    }
+                                    if v >= 16 { self.set_width_and_sync(v, false); }
                                 }
                             }
                             ResFocus::Height => {
                                 self.height_input.pop();
                                 if let Ok(v) = self.height_input.parse::<u32>() {
-                                    if v >= 16 {
-                                        self.set_height_and_sync(v, false);
-                                    }
+                                    if v >= 16 { self.set_height_and_sync(v, false); }
                                 }
                             }
                             ResFocus::None => {}
@@ -1976,9 +2132,7 @@ impl App for CompressOApp {
                                 if self.width_input.len() < 5 {
                                     self.width_input.push(ch);
                                     if let Ok(v) = self.width_input.parse::<u32>() {
-                                        if v >= 16 {
-                                            self.set_width_and_sync(v, false);
-                                        }
+                                        if v >= 16 { self.set_width_and_sync(v, false); }
                                     }
                                 }
                             }
@@ -1986,9 +2140,7 @@ impl App for CompressOApp {
                                 if self.height_input.len() < 5 {
                                     self.height_input.push(ch);
                                     if let Ok(v) = self.height_input.parse::<u32>() {
-                                        if v >= 16 {
-                                            self.set_height_and_sync(v, false);
-                                        }
+                                        if v >= 16 { self.set_height_and_sync(v, false); }
                                     }
                                 }
                             }
@@ -1998,10 +2150,18 @@ impl App for CompressOApp {
                         return;
                     }
                 }
-                if code == 1 {
+                if code == 57 {
+                    // Spacebar toggles video playback!
+                    self.toggle_playback();
+                    u.dirty();
+                } else if code == 1 {
                     if self.modal != Modal::None {
                         self.modal = Modal::None;
+                    } else if self.fullscreen {
+                        self.fullscreen = false;
+                        u.action = Action::Fullscreen(false);
                     } else if !self.items.is_empty() && !self.is_compressing {
+                        self.player.stop();
                         self.items.clear();
                         self.selected = 0;
                         self.is_completed = false;
@@ -2028,12 +2188,16 @@ impl App for CompressOApp {
         if self.startup_ms == 0.0 {
             self.startup_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
         }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+        self.anim_active = false;
         self.hits.clear();
+
         let pal = Palette::for_theme(self.cfg.theme);
-        if u.max {
+        if u.max || self.fullscreen {
             c.rect(Rect(0, 0, u.width, u.height), pal.bg);
         } else {
-            // True transparent Wayland SHM rounded window corners!
             c.p.fill(0);
             rounded_border(c, Rect(0, 0, u.width, u.height), 14, pal.bg, pal.border, 1);
         }
@@ -2041,12 +2205,12 @@ impl App for CompressOApp {
         self.draw_titlebar(u, c, &pal);
 
         if self.items.is_empty() {
-            self.draw_dropzone(u, c, &pal);
+            self.draw_dropzone(u, c, &pal, dt);
         } else {
-            self.draw_workspace(u, c, &pal);
+            self.draw_workspace(u, c, &pal, dt);
         }
 
-        self.draw_modal(u, c, &pal);
+        self.draw_modal(u, c, &pal, dt);
 
         if let Some((msg, until, col)) = &self.toast {
             if Instant::now() < *until {
@@ -2060,6 +2224,14 @@ impl App for CompressOApp {
 
     fn tick(&mut self, u: &mut Ui, now: Instant, _fds: &mut Vec<libc::pollfd>) -> Instant {
         let mut changed = false;
+
+        // Poll decoded video frames from playback thread
+        if let Some(frame) = self.player.poll() {
+            if let Some(item) = self.items.get_mut(self.selected) {
+                item.preview = Some(frame);
+                changed = true;
+            }
+        }
 
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
@@ -2088,10 +2260,7 @@ impl App for CompressOApp {
                         }
                     }
                     self.set_toast(
-                        format!(
-                            "Saved as {}",
-                            dest.file_name().unwrap_or_default().to_string_lossy()
-                        ),
+                        format!("Saved as {}", dest.file_name().unwrap_or_default().to_string_lossy()),
                         SUCCESS,
                     );
                     changed = true;
@@ -2109,12 +2278,7 @@ impl App for CompressOApp {
                             item.status = ItemStatus::Compressing { progress, speed };
                         }
                     }
-                    WorkerEvent::Done {
-                        id,
-                        output_path,
-                        output_size,
-                        preview,
-                    } => {
+                    WorkerEvent::Done { id, output_path, output_size, preview } => {
                         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                             item.compressed_preview = preview;
                             item.status = ItemStatus::Done {
@@ -2129,9 +2293,7 @@ impl App for CompressOApp {
                             item.status = ItemStatus::Error(message);
                         }
                     }
-                    WorkerEvent::AllDone => {
-                        finished = true;
-                    }
+                    WorkerEvent::AllDone => finished = true,
                 }
             }
         }
@@ -2151,11 +2313,15 @@ impl App for CompressOApp {
             }
         }
 
-        if changed {
+        if changed || self.anim_active {
             u.dirty();
         }
 
-        if self.is_compressing || self.toast.is_some() {
+        if self.anim_active {
+            now + Duration::from_millis(16) // 60fps smooth animations, drops to idle when settled!
+        } else if self.player.playing {
+            now + Duration::from_millis(20)
+        } else if self.is_compressing || self.toast.is_some() {
             now + Duration::from_millis(50)
         } else {
             now + Duration::from_millis(250)
@@ -2177,7 +2343,6 @@ fn configure_poppins_font() {
     ];
     for c in candidates {
         if c.is_file() {
-            // SAFETY: called at startup before spawning any threads.
             unsafe { std::env::set_var("ZERO_FONT", c) };
             return;
         }
@@ -2197,7 +2362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--bench" => bench = Some(start),
             "--preview" => {
                 if let Some(p) = args.next() {
-                    preview = Some((start + Duration::from_millis(300), p));
+                    preview = Some((start + Duration::from_millis(320), p));
                 }
             }
             a if !a.starts_with('-') => files.push(PathBuf::from(a)),

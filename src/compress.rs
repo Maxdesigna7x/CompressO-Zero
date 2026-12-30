@@ -236,37 +236,6 @@ impl ImageFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageMaxWidth {
-    Original,
-    W2560,
-    W1920,
-    W1280,
-    W800,
-}
-
-impl ImageMaxWidth {
-    pub const ALL: [Self; 5] = [Self::Original, Self::W2560, Self::W1920, Self::W1280, Self::W800];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Original => "Original",
-            Self::W2560 => "2560px",
-            Self::W1920 => "1920px",
-            Self::W1280 => "1280px",
-            Self::W800 => "800px",
-        }
-    }
-    pub fn pixels(self) -> Option<u32> {
-        match self {
-            Self::Original => None,
-            Self::W2560 => Some(2560),
-            Self::W1920 => Some(1920),
-            Self::W1280 => Some(1280),
-            Self::W800 => Some(800),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioFormat {
     Mp3,
     Opus,
@@ -372,7 +341,6 @@ pub struct CompressSettings {
     pub image_quality: u32, // 10..100 (higher = better)
     pub image_target_kb: u32,
     pub image_format: ImageFormat,
-    pub image_max_width: ImageMaxWidth,
     // Audio
     pub audio_format: AudioFormat,
     pub audio_bitrate: AudioBitrate,
@@ -411,7 +379,6 @@ impl Default for CompressSettings {
             image_quality: 50,
             image_target_kb: 300,
             image_format: ImageFormat::Webp,
-            image_max_width: ImageMaxWidth::Original,
             audio_format: AudioFormat::Opus,
             audio_bitrate: AudioBitrate::K128,
             audio_channels: AudioChannels::Original,
@@ -885,7 +852,7 @@ fn compress_image(
                 return Err("Cancelled".into());
             }
             let mid = (lo + hi) / 2;
-            encode_image_once(&item.path, &out, &target_ext, mid, s.image_max_width.pixels(), custom_dims)?;
+            encode_image_once(&item.path, &out, &target_ext, mid, None, custom_dims)?;
             let sz = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX);
             if sz <= target_bytes {
                 best_q = mid;
@@ -902,7 +869,7 @@ fn compress_image(
                 break;
             }
         }
-        encode_image_once(&item.path, &out, &target_ext, best_q, s.image_max_width.pixels(), custom_dims)?;
+        encode_image_once(&item.path, &out, &target_ext, best_q, None, custom_dims)?;
         return Ok(out);
     }
 
@@ -911,7 +878,7 @@ fn compress_image(
         &out,
         &target_ext,
         s.image_quality,
-        s.image_max_width.pixels(),
+        None,
         custom_dims,
     )?;
     let _ = tx.send(WorkerEvent::Progress {

@@ -203,7 +203,7 @@ pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
                 item.display_width = w;
                 item.display_height = h;
                 item.codec = item.extension.clone();
-                item.preview = Some(PreviewBitmap::from_dynamic_image(&img, 760, 560));
+                item.preview = Some(PreviewBitmap::from_dynamic_image(&img, 1440, 1080));
             } else {
                 probe_with_ffprobe(&mut item);
             }
@@ -301,15 +301,20 @@ fn probe_with_ffprobe(item: &mut MediaItem) {
 }
 
 pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
-    // Convert anamorphic SAR pixels to true square pixels (iw*sar) and preserve aspect ratio!
-    let vf = "scale=trunc(iw*sar/2)*2:ih,setsar=1,scale='min(760,iw)':'min(560,ih)':force_original_aspect_ratio=decrease";
+    extract_video_frame_at(path, 0.5).or_else(|| extract_video_frame_at(path, 0.0))
+}
+
+pub fn extract_video_frame_at(path: &Path, secs: f64) -> Option<PreviewBitmap> {
+    // High-resolution SAR-corrected square-pixel extraction (up to 1440x1080) with Lanczos scaling
+    let vf = "scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1,scale='min(1440,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:flags=lanczos";
+    let ss = format!("{:.3}", secs.max(0.0));
     let out = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-ss",
-            "0.5",
+            &ss,
             "-i",
         ])
         .arg(path)
@@ -327,32 +332,15 @@ pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.is_empty() {
-        let out2 = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                vf,
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ])
-            .output()
-            .ok()?;
-        let img = image::load_from_memory(&out2.stdout).ok()?;
-        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 560));
+        return None;
     }
     let img = image::load_from_memory(&out.stdout).ok()?;
-    Some(PreviewBitmap::from_dynamic_image(&img, 760, 560))
+    Some(PreviewBitmap::from_dynamic_image(&img, 1440, 1080))
 }
 
 pub fn load_preview_image(path: &Path) -> Option<PreviewBitmap> {
     if let Ok(img) = image::open(path) {
-        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+        return Some(PreviewBitmap::from_dynamic_image(&img, 1440, 1080));
     }
     extract_video_thumbnail(path)
 }
