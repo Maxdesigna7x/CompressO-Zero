@@ -1,9 +1,9 @@
 use crate::media::{PreviewBitmap, extract_video_frame_at};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub enum PlayerMsg {
@@ -23,6 +23,54 @@ pub struct VideoPlayer {
     pids: Arc<Mutex<Vec<u32>>>,
     rx: Option<mpsc::Receiver<PlayerMsg>>,
     recycle_tx: Option<mpsc::SyncSender<Vec<u32>>>,
+}
+
+fn build_seek_ffmpeg(path: &Path, start_s: f64) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+    if start_s > 2.0 {
+        let fast = format!("{:.3}", start_s - 1.5);
+        cmd.args(["-ss", &fast, "-i"]).arg(path).args(["-ss", "1.500"]);
+    } else {
+        let exact = format!("{:.3}", start_s.max(0.0));
+        cmd.arg("-i").arg(path).args(["-ss", &exact]);
+    }
+    cmd
+}
+
+fn spawn_audio_sink() -> Option<std::process::Child> {
+    // Prefer native PipeWire (pw-cat) for <15ms latency, fallback to paplay
+    Command::new("pw-cat")
+        .args([
+            "--playback",
+            "--raw",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+            "--format",
+            "s16",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .or_else(|| {
+            Command::new("paplay")
+                .args([
+                    "--raw",
+                    "--rate=48000",
+                    "--channels=2",
+                    "--format=s16le",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        })
 }
 
 impl VideoPlayer {
@@ -68,8 +116,8 @@ impl VideoPlayer {
         }
     }
 
-    /// Decode directly at the exact target display box `(max_w, max_h)` in native BGRA (= premultiplied ARGB8888 on x86_64)
-    /// so zero-engine blits with `memcpy` (0.08ms/frame, zero scaling, zero pixel-format conversion)!
+    /// Decode video at exact target display box `(max_w, max_h)` in native BGRA AND audio in sample-accurate PCM
+    /// using the IDENTICAL hybrid seek (`-ss fast -i file -ss fine`) and synchronized barrier start!
     pub fn start(
         &mut self,
         path: PathBuf,
@@ -90,7 +138,6 @@ impl VideoPlayer {
         self.position_secs = start_s;
         self.playing = true;
 
-        // Compute exact fitted output dimensions matching the UI preview rect!
         let bound_w = max_w.clamp(160, 1440) as f64;
         let bound_h = max_h.clamp(120, 1080) as f64;
         let (dw, dh) = if display_w > 0 && display_h > 0 {
@@ -111,46 +158,96 @@ impl VideoPlayer {
         self.recycle_tx = Some(rec_tx);
         let muted = self.muted;
 
-        std::thread::spawn(move || {
-            let ss_str = format!("{start_s:.3}");
+        // Barrier synchronizes video frame 0 and audio sample 0 so they start at the EXACT same instant!
+        let barrier = if !muted {
+            Some(Arc::new(Barrier::new(2)))
+        } else {
+            None
+        };
 
-            // Start audio (ffplay) if not muted
-            if !muted {
-                if let Ok(audio_child) = Command::new("ffplay")
+        // 1. Sample-accurate Audio Thread (identical hybrid seek -> raw s16le 48kHz -> pw-cat/paplay)
+        if let Some(bar_a) = barrier.clone() {
+            let path_a = path.clone();
+            let stop_a = stop.clone();
+            let pids_a = pids.clone();
+            std::thread::spawn(move || {
+                let mut cmd = build_seek_ffmpeg(&path_a, start_s);
+                let Ok(mut dec) = cmd
                     .args([
-                        "-nodisp",
-                        "-autoexit",
-                        "-loglevel",
-                        "quiet",
                         "-vn",
-                        "-ss",
-                        &ss_str,
+                        "-f",
+                        "s16le",
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        "-",
                     ])
-                    .arg(&path)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                {
-                    if let Ok(mut g) = pids.lock() {
-                        g.push(audio_child.id());
+                else {
+                    bar_a.wait();
+                    return;
+                };
+                if let Ok(mut g) = pids_a.lock() {
+                    g.push(dec.id());
+                }
+
+                let mut first_buf = [0u8; 3840]; // 20ms of 48kHz stereo s16le
+                let Some(mut dec_out) = dec.stdout.take() else {
+                    bar_a.wait();
+                    let _ = dec.kill();
+                    let _ = dec.wait();
+                    return;
+                };
+                let first_n = dec_out.read(&mut first_buf).unwrap_or(0);
+                // Sync with video frame 0 before opening audio sink!
+                bar_a.wait();
+                if first_n == 0 || stop_a.load(Ordering::SeqCst) {
+                    let _ = dec.kill();
+                    let _ = dec.wait();
+                    return;
+                }
+
+                let Some(mut sink) = spawn_audio_sink() else {
+                    let _ = dec.kill();
+                    let _ = dec.wait();
+                    return;
+                };
+                if let Ok(mut g) = pids_a.lock() {
+                    g.push(sink.id());
+                }
+                if let Some(mut sink_in) = sink.stdin.take() {
+                    if sink_in.write_all(&first_buf[..first_n]).is_ok() {
+                        let mut buf = [0u8; 8192];
+                        while !stop_a.load(Ordering::SeqCst) {
+                            match dec_out.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if sink_in.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
+                let _ = dec.kill();
+                let _ = dec.wait();
+                let _ = sink.kill();
+                let _ = sink.wait();
+            });
+        }
 
+        // 2. Frame-accurate Video Thread
+        std::thread::spawn(move || {
             let fps = 30.0f64;
-            // Hybrid frame-accurate seek: fast keyframe jump before -i, exact fine seek after -i!
             let vf = format!(
                 "scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear,fps={fps}"
             );
-            let mut cmd = Command::new("ffmpeg");
-            cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
-            if start_s > 2.0 {
-                let fast = format!("{:.3}", start_s - 1.5);
-                cmd.args(["-ss", &fast, "-i"]).arg(&path).args(["-ss", "1.500"]);
-            } else {
-                cmd.arg("-i").arg(&path).args(["-ss", &ss_str]);
-            }
+            let mut cmd = build_seek_ffmpeg(&path, start_s);
             let Ok(mut child) = cmd
                 .args([
                     "-an",
@@ -167,13 +264,15 @@ impl VideoPlayer {
                 .stderr(Stdio::null())
                 .spawn()
             else {
+                if let Some(b) = barrier {
+                    b.wait();
+                }
                 let _ = tx.send(PlayerMsg::Ended);
                 return;
             };
 
-            let child_pid = child.id();
             if let Ok(mut g) = pids.lock() {
-                g.push(child_pid);
+                g.push(child.id());
             }
 
             let pixel_count = (dw as usize) * (dh as usize);
@@ -181,13 +280,18 @@ impl VideoPlayer {
             let mut raw = vec![0u8; frame_bytes];
             let mut t0 = Instant::now();
             let mut frame_idx = 0u64;
+            let mut synced = false;
 
             if let Some(mut stdout) = child.stdout.take() {
                 while !stop.load(Ordering::SeqCst) {
                     if stdout.read_exact(&mut raw).is_err() {
                         break;
                     }
-                    if frame_idx == 0 {
+                    if !synced {
+                        synced = true;
+                        if let Some(b) = &barrier {
+                            b.wait();
+                        }
                         t0 = Instant::now();
                     }
                     let target_t = Duration::from_secs_f64(frame_idx as f64 / fps);
@@ -208,15 +312,12 @@ impl VideoPlayer {
                         break;
                     }
 
-                    // Reuse recycled Vec<u32> buffer (zero heap allocations during steady playback!)
                     let mut pixels = rec_rx
                         .try_recv()
                         .ok()
                         .filter(|v| v.len() == pixel_count)
                         .unwrap_or_else(|| vec![0u32; pixel_count]);
 
-                    // Direct bulk memcpy of BGRA bytes into u32 ARGB8888 (little-endian identical!)
-                    // SAFETY: pixels has exact length pixel_count = frame_bytes / 4, valid for write.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             raw.as_ptr(),
@@ -235,9 +336,13 @@ impl VideoPlayer {
                     if let Err(mpsc::TrySendError::Full(PlayerMsg::Frame { bitmap, .. })) =
                         tx.try_send(PlayerMsg::Frame { bitmap: bmp, pos_secs })
                     {
-                        // Channel full: drop frame cleanly (UI is busy), keep sync!
                         drop(bitmap);
                     }
+                }
+            }
+            if !synced {
+                if let Some(b) = barrier {
+                    b.wait();
                 }
             }
             let _ = child.kill();
