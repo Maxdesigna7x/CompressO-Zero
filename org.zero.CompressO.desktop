@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=CompressO Zero
+Comment=Comprime vídeos, imágenes y audio al instante con arquitectura Zero
+Type=Application
+Exec=compresso-zero %F
+Icon=org.zero.CompressO
+Terminal=false
+Categories=AudioVideo;Graphics;Utility;
+MimeType=video/mp4;video/quicktime;video/webm;video/x-matroska;video/x-msvideo;image/png;image/jpeg;image/webp;image/gif;image/avif;audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/aac;audio/opus;

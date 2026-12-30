@@ -1,0 +1,367 @@
+use image::GenericImageView;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Image,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "ts" | "mts" | "m2ts" | "flv"
+            | "wmv" => Some(Self::Video),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "tiff" | "tif" => {
+                Some(Self::Image)
+            }
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "aac" | "m4a" | "aiff" | "wma" => {
+                Some(Self::Audio)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Image => "Image",
+            Self::Audio => "Audio",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PreviewBitmap {
+    pub width: i32,
+    pub height: i32,
+    /// Premultiplied ARGB8888 pixels matching zero-engine's Canvas format.
+    pub pixels: Vec<u32>,
+}
+
+impl PreviewBitmap {
+    pub fn from_dynamic_image(img: &image::DynamicImage, max_w: u32, max_h: u32) -> Self {
+        let (w, h) = img.dimensions();
+        let resized = if w > max_w || h > max_h {
+            img.thumbnail(max_w, max_h)
+        } else {
+            img.clone()
+        };
+        let rgba = resized.to_rgba8();
+        let (rw, rh) = rgba.dimensions();
+        let mut pixels = Vec::with_capacity((rw * rh) as usize);
+        for px in rgba.pixels() {
+            let [r, g, b, a] = px.0;
+            let af = a as u32;
+            let pr = (r as u32 * af) / 255;
+            let pg = (g as u32 * af) / 255;
+            let pb = (b as u32 * af) / 255;
+            pixels.push((af << 24) | (pr << 16) | (pg << 8) | pb);
+        }
+        Self {
+            width: rw as i32,
+            height: rh as i32,
+            pixels,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemStatus {
+    Idle,
+    Compressing {
+        progress: f32,
+        speed: String,
+    },
+    Done {
+        output_path: PathBuf,
+        output_size: u64,
+        saved_path: Option<PathBuf>,
+    },
+    Error(String),
+}
+
+#[derive(Clone)]
+pub struct MediaItem {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: MediaKind,
+    pub original_size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: f64,
+    pub fps: f64,
+    pub codec: String,
+    pub preview: Option<PreviewBitmap>,
+    pub compressed_preview: Option<PreviewBitmap>,
+    pub status: ItemStatus,
+}
+
+impl MediaItem {
+    pub fn info_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.width > 0 && self.height > 0 {
+            parts.push(format!("{}×{}", self.width, self.height));
+        }
+        if !self.codec.is_empty() {
+            parts.push(self.codec.to_uppercase());
+        }
+        if self.fps > 0.1 {
+            parts.push(format!("{:.0} fps", self.fps));
+        }
+        if self.duration_secs > 0.05 {
+            parts.push(format_duration(self.duration_secs));
+        }
+        parts.push(format_bytes(self.original_size));
+        parts.join("  ·  ")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HwEncoders {
+    pub h264_nvenc: bool,
+    pub hevc_nvenc: bool,
+    pub av1_nvenc: bool,
+    pub h264_vaapi: bool,
+    pub hevc_vaapi: bool,
+}
+
+impl HwEncoders {
+    pub fn detect() -> Self {
+        let Ok(out) = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            return Self::default();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        Self {
+            h264_nvenc: text.contains("h264_nvenc"),
+            hevc_nvenc: text.contains("hevc_nvenc"),
+            av1_nvenc: text.contains("av1_nvenc"),
+            h264_vaapi: text.contains("h264_vaapi"),
+            hevc_vaapi: text.contains("hevc_vaapi"),
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.h264_nvenc || self.hevc_nvenc || self.av1_nvenc || self.h264_vaapi || self.hevc_vaapi
+    }
+}
+
+pub fn probe_media(id: u64, path: PathBuf) -> Option<MediaItem> {
+    let kind = MediaKind::from_path(&path)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let original_size = meta.len();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+
+    let mut item = MediaItem {
+        id,
+        path: path.clone(),
+        name,
+        kind,
+        original_size,
+        width: 0,
+        height: 0,
+        duration_secs: 0.0,
+        fps: 0.0,
+        codec: String::new(),
+        preview: None,
+        compressed_preview: None,
+        status: ItemStatus::Idle,
+    };
+
+    match kind {
+        MediaKind::Image => {
+            if let Ok(img) = image::open(&path) {
+                let (w, h) = img.dimensions();
+                item.width = w;
+                item.height = h;
+                item.codec = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("IMG")
+                    .to_string();
+                item.preview = Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+            } else {
+                probe_with_ffprobe(&mut item);
+            }
+        }
+        MediaKind::Video => {
+            probe_with_ffprobe(&mut item);
+            item.preview = extract_video_thumbnail(&path);
+        }
+        MediaKind::Audio => {
+            probe_with_ffprobe(&mut item);
+        }
+    }
+    Some(item)
+}
+
+fn probe_with_ffprobe(item: &mut MediaItem) {
+    let Ok(out) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(&item.path)
+        .output()
+    else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return;
+    };
+    if let Some(dur) = val
+        .pointer("/format/duration")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        item.duration_secs = dur;
+    }
+    if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let stype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            if (item.kind == MediaKind::Video && stype == "video")
+                || (item.kind == MediaKind::Image && stype == "video")
+                || (item.kind == MediaKind::Audio && stype == "audio")
+            {
+                if let Some(w) = s.get("width").and_then(|v| v.as_u64()) {
+                    item.width = w as u32;
+                }
+                if let Some(h) = s.get("height").and_then(|v| v.as_u64()) {
+                    item.height = h as u32;
+                }
+                if let Some(c) = s.get("codec_name").and_then(|v| v.as_str()) {
+                    item.codec = c.to_string();
+                }
+                if let Some(rate) = s.get("r_frame_rate").and_then(|v| v.as_str()) {
+                    if let Some((num, den)) = rate.split_once('/') {
+                        if let (Ok(n), Ok(d)) = (num.parse::<f64>(), den.parse::<f64>()) {
+                            if d > 0.0 {
+                                item.fps = n / d;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+pub fn extract_video_thumbnail(path: &Path) -> Option<PreviewBitmap> {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            "0.5",
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(760,iw)':-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        // Retry at 0.0s for very short clips
+        let out2 = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(760,iw)':-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ])
+            .output()
+            .ok()?;
+        let img = image::load_from_memory(&out2.stdout).ok()?;
+        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+    }
+    let img = image::load_from_memory(&out.stdout).ok()?;
+    Some(PreviewBitmap::from_dynamic_image(&img, 760, 520))
+}
+
+pub fn load_preview_image(path: &Path) -> Option<PreviewBitmap> {
+    if let Ok(img) = image::open(path) {
+        return Some(PreviewBitmap::from_dynamic_image(&img, 760, 520));
+    }
+    extract_video_thumbnail(path)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+pub fn parse_drop_uris(uris: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in uris.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Ok(url) = url::Url::parse(trimmed) {
+            if let Ok(p) = url.to_file_path() {
+                out.push(p);
+                continue;
+            }
+        }
+        let p = PathBuf::from(trimmed);
+        if p.exists() {
+            out.push(p);
+        }
+    }
+    out
+}

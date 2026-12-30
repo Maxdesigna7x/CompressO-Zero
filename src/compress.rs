@@ -1,0 +1,931 @@
+use crate::media::{HwEncoders, MediaItem, MediaKind, PreviewBitmap, load_preview_image};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetKind {
+    Tiny,
+    Balanced,
+    HighQuality,
+    TargetSize,
+}
+
+impl PresetKind {
+    pub const ALL: [Self; 4] = [Self::Tiny, Self::Balanced, Self::HighQuality, Self::TargetSize];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tiny => "Tiny",
+            Self::Balanced => "Balanced",
+            Self::HighQuality => "High Quality",
+            Self::TargetSize => "Target Size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFormat {
+    Mp4,
+    Webm,
+    Mkv,
+    Mov,
+    Gif,
+}
+
+impl VideoFormat {
+    pub const ALL: [Self; 5] = [Self::Mp4, Self::Webm, Self::Mkv, Self::Mov, Self::Gif];
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Gif => "gif",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Webm => "WEBM",
+            Self::Mkv => "MKV",
+            Self::Mov => "MOV",
+            Self::Gif => "GIF",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    H265,
+    Av1,
+    Vp9,
+}
+
+impl VideoCodec {
+    pub const ALL: [Self; 4] = [Self::H264, Self::H265, Self::Av1, Self::Vp9];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    Original,
+    P1080,
+    P720,
+    P480,
+}
+
+impl Resolution {
+    pub const ALL: [Self; 4] = [Self::Original, Self::P1080, Self::P720, Self::P480];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        }
+    }
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpsOption {
+    Original,
+    Fps60,
+    Fps30,
+    Fps24,
+}
+
+impl FpsOption {
+    pub const ALL: [Self; 4] = [Self::Original, Self::Fps60, Self::Fps30, Self::Fps24];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Fps60 => "60",
+            Self::Fps30 => "30",
+            Self::Fps24 => "24",
+        }
+    }
+    pub fn value(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Fps60 => Some(60),
+            Self::Fps30 => Some(30),
+            Self::Fps24 => Some(24),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioTrackMode {
+    Keep,
+    Compress128k,
+    Mute,
+}
+
+impl AudioTrackMode {
+    pub const ALL: [Self; 3] = [Self::Keep, Self::Compress128k, Self::Mute];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "Keep",
+            Self::Compress128k => "128k",
+            Self::Mute => "Mute",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Same,
+    Webp,
+    Jpg,
+    Png,
+    Avif,
+}
+
+impl ImageFormat {
+    pub const ALL: [Self; 5] = [Self::Same, Self::Webp, Self::Jpg, Self::Png, Self::Avif];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Same => "Same",
+            Self::Webp => "WEBP",
+            Self::Jpg => "JPG",
+            Self::Png => "PNG",
+            Self::Avif => "AVIF",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMaxWidth {
+    Original,
+    W2560,
+    W1920,
+    W1280,
+    W800,
+}
+
+impl ImageMaxWidth {
+    pub const ALL: [Self; 5] = [Self::Original, Self::W2560, Self::W1920, Self::W1280, Self::W800];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::W2560 => "2560px",
+            Self::W1920 => "1920px",
+            Self::W1280 => "1280px",
+            Self::W800 => "800px",
+        }
+    }
+    pub fn pixels(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::W2560 => Some(2560),
+            Self::W1920 => Some(1920),
+            Self::W1280 => Some(1280),
+            Self::W800 => Some(800),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFormat {
+    Mp3,
+    Opus,
+    Aac,
+    Flac,
+    Ogg,
+}
+
+impl AudioFormat {
+    pub const ALL: [Self; 5] = [Self::Mp3, Self::Opus, Self::Aac, Self::Flac, Self::Ogg];
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Aac => "m4a",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp3 => "MP3",
+            Self::Opus => "OPUS",
+            Self::Aac => "AAC",
+            Self::Flac => "FLAC",
+            Self::Ogg => "OGG",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBitrate {
+    K64,
+    K128,
+    K192,
+    K320,
+}
+
+impl AudioBitrate {
+    pub const ALL: [Self; 4] = [Self::K64, Self::K128, Self::K192, Self::K320];
+    pub fn kbps(self) -> u32 {
+        match self {
+            Self::K64 => 64,
+            Self::K128 => 128,
+            Self::K192 => 192,
+            Self::K320 => 320,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::K64 => "64k",
+            Self::K128 => "128k",
+            Self::K192 => "192k",
+            Self::K320 => "320k",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioChannels {
+    Original,
+    Stereo,
+    Mono,
+}
+
+impl AudioChannels {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Stereo, Self::Mono];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Stereo => "Stereo",
+            Self::Mono => "Mono",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompressSettings {
+    pub preset: PresetKind,
+    // Video
+    pub video_crf: u32, // 18..42 (higher = smaller)
+    pub video_target_mb: u32,
+    pub video_format: VideoFormat,
+    pub video_codec: VideoCodec,
+    pub video_resolution: Resolution,
+    pub video_fps: FpsOption,
+    pub video_audio: AudioTrackMode,
+    // Image
+    pub image_quality: u32, // 10..100 (higher = better)
+    pub image_target_kb: u32,
+    pub image_format: ImageFormat,
+    pub image_max_width: ImageMaxWidth,
+    // Audio
+    pub audio_format: AudioFormat,
+    pub audio_bitrate: AudioBitrate,
+    pub audio_channels: AudioChannels,
+    // Shared
+    pub use_target_size: bool,
+    pub hardware_accel: bool,
+    pub strip_metadata: bool,
+    pub cpu_threads: u32,
+}
+
+impl Default for CompressSettings {
+    fn default() -> Self {
+        Self {
+            preset: PresetKind::Balanced,
+            video_crf: 26,
+            video_target_mb: 10,
+            video_format: VideoFormat::Mp4,
+            video_codec: VideoCodec::H264,
+            video_resolution: Resolution::Original,
+            video_fps: FpsOption::Original,
+            video_audio: AudioTrackMode::Compress128k,
+            image_quality: 75,
+            image_target_kb: 300,
+            image_format: ImageFormat::Webp,
+            image_max_width: ImageMaxWidth::Original,
+            audio_format: AudioFormat::Opus,
+            audio_bitrate: AudioBitrate::K128,
+            audio_channels: AudioChannels::Original,
+            use_target_size: false,
+            hardware_accel: true,
+            strip_metadata: true,
+            cpu_threads: 0,
+        }
+    }
+}
+
+impl CompressSettings {
+    pub fn apply_preset(&mut self, preset: PresetKind) {
+        self.preset = preset;
+        match preset {
+            PresetKind::Tiny => {
+                self.use_target_size = false;
+                self.video_crf = 32;
+                self.video_resolution = Resolution::P720;
+                self.video_audio = AudioTrackMode::Compress128k;
+                self.image_quality = 55;
+                self.image_format = ImageFormat::Webp;
+                self.audio_bitrate = AudioBitrate::K64;
+            }
+            PresetKind::Balanced => {
+                self.use_target_size = false;
+                self.video_crf = 26;
+                self.video_resolution = Resolution::Original;
+                self.video_audio = AudioTrackMode::Compress128k;
+                self.image_quality = 75;
+                self.image_format = ImageFormat::Webp;
+                self.audio_bitrate = AudioBitrate::K128;
+            }
+            PresetKind::HighQuality => {
+                self.use_target_size = false;
+                self.video_crf = 21;
+                self.video_resolution = Resolution::Original;
+                self.video_audio = AudioTrackMode::Keep;
+                self.image_quality = 88;
+                self.image_format = ImageFormat::Same;
+                self.audio_bitrate = AudioBitrate::K192;
+            }
+            PresetKind::TargetSize => {
+                self.use_target_size = true;
+            }
+        }
+    }
+}
+
+pub enum WorkerEvent {
+    Progress {
+        id: u64,
+        progress: f32,
+        speed: String,
+    },
+    Done {
+        id: u64,
+        output_path: PathBuf,
+        output_size: u64,
+        preview: Option<PreviewBitmap>,
+    },
+    Error {
+        id: u64,
+        message: String,
+    },
+    AllDone,
+}
+
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            active_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.active_pid.lock() {
+            if let Some(pid) = *guard {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+        }
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+    fn set_pid(&self, pid: Option<u32>) {
+        if let Ok(mut guard) = self.active_pid.lock() {
+            *guard = pid;
+        }
+    }
+}
+
+pub fn temp_output_path(item: &MediaItem, ext: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("compresso-zero");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = item
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    dir.join(format!("{stem}_{}.{ext}", item.id))
+}
+
+pub fn spawn_batch(
+    items: Vec<MediaItem>,
+    settings: CompressSettings,
+    hw: HwEncoders,
+    tx: mpsc::Sender<WorkerEvent>,
+    cancel: CancelHandle,
+) {
+    std::thread::spawn(move || {
+        for item in items {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let _ = tx.send(WorkerEvent::Progress {
+                id: item.id,
+                progress: 0.02,
+                speed: "starting...".into(),
+            });
+            let res = match item.kind {
+                MediaKind::Video => compress_video(&item, &settings, &hw, &tx, &cancel),
+                MediaKind::Image => compress_image(&item, &settings, &tx, &cancel),
+                MediaKind::Audio => compress_audio(&item, &settings, &tx, &cancel),
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            match res {
+                Ok(out_path) => {
+                    let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    let preview = if item.kind == MediaKind::Image {
+                        load_preview_image(&out_path)
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(WorkerEvent::Done {
+                        id: item.id,
+                        output_path: out_path,
+                        output_size: size,
+                        preview,
+                    });
+                }
+                Err(msg) => {
+                    let _ = tx.send(WorkerEvent::Error {
+                        id: item.id,
+                        message: msg,
+                    });
+                }
+            }
+        }
+        let _ = tx.send(WorkerEvent::AllDone);
+    });
+}
+
+fn compress_video(
+    item: &MediaItem,
+    s: &CompressSettings,
+    hw: &HwEncoders,
+    tx: &mpsc::Sender<WorkerEvent>,
+    cancel: &CancelHandle,
+) -> Result<PathBuf, String> {
+    let ext = s.video_format.ext();
+    let out = temp_output_path(item, ext);
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "-i".into(),
+        item.path.to_string_lossy().into_owned(),
+    ];
+
+    if s.cpu_threads > 0 {
+        args.push("-threads".into());
+        args.push(s.cpu_threads.to_string());
+    }
+
+    if s.strip_metadata {
+        args.push("-map_metadata".into());
+        args.push("-1".into());
+    }
+
+    // Video filters
+    let mut vf = Vec::new();
+    if let Some(mh) = s.video_resolution.max_height() {
+        vf.push(format!("scale=-2:'min({mh},ih)'"));
+    }
+    if let Some(fps) = s.video_fps.value() {
+        vf.push(format!("fps={fps}"));
+    }
+
+    if s.video_format == VideoFormat::Gif {
+        if vf.is_empty() {
+            vf.push("fps=15,scale='min(640,iw)':-1:flags=lanczos".into());
+        }
+        args.push("-vf".into());
+        args.push(vf.join(","));
+        args.push("-an".into());
+    } else {
+        if !vf.is_empty() {
+            args.push("-vf".into());
+            args.push(vf.join(","));
+        }
+
+        // Codec selection (with optional NVENC hw accel)
+        let (vcodec, is_nvenc) = match s.video_codec {
+            VideoCodec::H264 => {
+                if s.hardware_accel && hw.h264_nvenc {
+                    ("h264_nvenc", true)
+                } else {
+                    ("libx264", false)
+                }
+            }
+            VideoCodec::H265 => {
+                if s.hardware_accel && hw.hevc_nvenc {
+                    ("hevc_nvenc", true)
+                } else {
+                    ("libx265", false)
+                }
+            }
+            VideoCodec::Av1 => {
+                if s.hardware_accel && hw.av1_nvenc {
+                    ("av1_nvenc", true)
+                } else {
+                    ("libsvtav1", false)
+                }
+            }
+            VideoCodec::Vp9 => ("libvpx-vp9", false),
+        };
+        args.push("-c:v".into());
+        args.push(vcodec.into());
+
+        if s.use_target_size && item.duration_secs > 0.5 {
+            let total_bits = (s.video_target_mb as f64) * 8.0 * 1024.0 * 1024.0 * 0.94;
+            let audio_bps = match s.video_audio {
+                AudioTrackMode::Mute => 0.0,
+                AudioTrackMode::Compress128k => 128_000.0,
+                AudioTrackMode::Keep => 160_000.0,
+            };
+            let v_kbps = (((total_bits / item.duration_secs) - audio_bps) / 1000.0)
+                .clamp(120.0, 50_000.0) as u32;
+            args.push("-b:v".into());
+            args.push(format!("{v_kbps}k"));
+            args.push("-maxrate".into());
+            args.push(format!("{}k", (v_kbps as f64 * 1.25) as u32));
+            args.push("-bufsize".into());
+            args.push(format!("{}k", v_kbps * 2));
+        } else if is_nvenc {
+            args.push("-rc".into());
+            args.push("vbr".into());
+            args.push("-cq".into());
+            args.push(s.video_crf.to_string());
+            args.push("-preset".into());
+            args.push("p4".into());
+        } else if vcodec == "libvpx-vp9" {
+            args.push("-crf".into());
+            args.push(s.video_crf.to_string());
+            args.push("-b:v".into());
+            args.push("0".into());
+        } else {
+            args.push("-crf".into());
+            args.push(s.video_crf.to_string());
+            if vcodec == "libx264" || vcodec == "libx265" {
+                args.push("-preset".into());
+                args.push("medium".into());
+            }
+        }
+
+        // Audio
+        match s.video_audio {
+            AudioTrackMode::Mute => {
+                args.push("-an".into());
+            }
+            AudioTrackMode::Keep => {
+                if s.video_format == VideoFormat::Webm {
+                    args.push("-c:a".into());
+                    args.push("libopus".into());
+                    args.push("-b:a".into());
+                    args.push("128k".into());
+                } else {
+                    args.push("-c:a".into());
+                    args.push("copy".into());
+                }
+            }
+            AudioTrackMode::Compress128k => {
+                args.push("-c:a".into());
+                if s.video_format == VideoFormat::Webm {
+                    args.push("libopus".into());
+                } else {
+                    args.push("aac".into());
+                }
+                args.push("-b:a".into());
+                args.push("128k".into());
+            }
+        }
+
+        if s.video_format == VideoFormat::Mp4 || s.video_format == VideoFormat::Mov {
+            args.push("-movflags".into());
+            args.push("+faststart".into());
+        }
+    }
+
+    args.push(out.to_string_lossy().into_owned());
+    run_ffmpeg_with_progress(&args, item.id, item.duration_secs, tx, cancel)?;
+    Ok(out)
+}
+
+fn compress_audio(
+    item: &MediaItem,
+    s: &CompressSettings,
+    tx: &mpsc::Sender<WorkerEvent>,
+    cancel: &CancelHandle,
+) -> Result<PathBuf, String> {
+    let ext = s.audio_format.ext();
+    let out = temp_output_path(item, ext);
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "-i".into(),
+        item.path.to_string_lossy().into_owned(),
+        "-vn".into(),
+    ];
+
+    if s.strip_metadata {
+        args.push("-map_metadata".into());
+        args.push("-1".into());
+    }
+
+    let codec = match s.audio_format {
+        AudioFormat::Mp3 => "libmp3lame",
+        AudioFormat::Opus => "libopus",
+        AudioFormat::Aac => "aac",
+        AudioFormat::Flac => "flac",
+        AudioFormat::Ogg => "libvorbis",
+    };
+    args.push("-c:a".into());
+    args.push(codec.into());
+
+    if s.audio_format != AudioFormat::Flac {
+        args.push("-b:a".into());
+        args.push(format!("{}k", s.audio_bitrate.kbps()));
+    }
+
+    match s.audio_channels {
+        AudioChannels::Original => {}
+        AudioChannels::Stereo => {
+            args.push("-ac".into());
+            args.push("2".into());
+        }
+        AudioChannels::Mono => {
+            args.push("-ac".into());
+            args.push("1".into());
+        }
+    }
+
+    args.push(out.to_string_lossy().into_owned());
+    run_ffmpeg_with_progress(&args, item.id, item.duration_secs, tx, cancel)?;
+    Ok(out)
+}
+
+fn compress_image(
+    item: &MediaItem,
+    s: &CompressSettings,
+    tx: &mpsc::Sender<WorkerEvent>,
+    cancel: &CancelHandle,
+) -> Result<PathBuf, String> {
+    let target_ext = match s.image_format {
+        ImageFormat::Same => item
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("jpg")
+            .to_ascii_lowercase(),
+        ImageFormat::Webp => "webp".into(),
+        ImageFormat::Jpg => "jpg".into(),
+        ImageFormat::Png => "png".into(),
+        ImageFormat::Avif => "avif".into(),
+    };
+    let out = temp_output_path(item, &target_ext);
+
+    let _ = tx.send(WorkerEvent::Progress {
+        id: item.id,
+        progress: 0.25,
+        speed: "encoding...".into(),
+    });
+
+    if s.use_target_size && target_ext != "png" {
+        let target_bytes = (s.image_target_kb as u64) * 1024;
+        let mut lo = 12u32;
+        let mut hi = 95u32;
+        let mut best_q = 60u32;
+        for step in 0..6 {
+            if cancel.is_cancelled() {
+                return Err("Cancelled".into());
+            }
+            let mid = (lo + hi) / 2;
+            encode_image_once(&item.path, &out, &target_ext, mid, s.image_max_width.pixels())?;
+            let sz = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(u64::MAX);
+            if sz <= target_bytes {
+                best_q = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid.saturating_sub(1).max(10);
+            }
+            let _ = tx.send(WorkerEvent::Progress {
+                id: item.id,
+                progress: 0.3 + (step as f32) * 0.1,
+                speed: format!("q={mid}"),
+            });
+            if lo > hi {
+                break;
+            }
+        }
+        encode_image_once(&item.path, &out, &target_ext, best_q, s.image_max_width.pixels())?;
+        return Ok(out);
+    }
+
+    encode_image_once(
+        &item.path,
+        &out,
+        &target_ext,
+        s.image_quality,
+        s.image_max_width.pixels(),
+    )?;
+    let _ = tx.send(WorkerEvent::Progress {
+        id: item.id,
+        progress: 0.95,
+        speed: "done".into(),
+    });
+    Ok(out)
+}
+
+fn encode_image_once(
+    input: &Path,
+    output: &Path,
+    ext: &str,
+    quality: u32,
+    max_width: Option<u32>,
+) -> Result<(), String> {
+    // Use ffmpeg for webp/avif/png/jpg so we get libwebp, libaom/svtav1, and fast scaling with zero extra deps.
+    if ext == "avif" && which_exists("avifenc") {
+        // Resize first if needed via ffmpeg, otherwise avifenc directly
+        let mut cmd = Command::new("avifenc");
+        let q = quality.clamp(1, 100);
+        cmd.args(["-q", &q.to_string(), "-s", "6"])
+            .arg(input)
+            .arg(output);
+        if max_width.is_none() {
+            let status = cmd.output().map_err(|e| e.to_string())?;
+            if status.status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    // Native Rust fast path for JPEG (when no AVIF/WebP lossy) or ffmpeg for WebP/AVIF/PNG
+    if (ext == "jpg" || ext == "jpeg") && max_width.is_none() {
+        if let Ok(img) = image::open(input) {
+            let rgb = img.to_rgb8();
+            let mut file = std::fs::File::create(output).map_err(|e| e.to_string())?;
+            let mut enc =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality.clamp(1, 100) as u8);
+            enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-map_metadata".into(),
+        "-1".into(),
+    ];
+    if let Some(mw) = max_width {
+        args.push("-vf".into());
+        args.push(format!("scale='min({mw},iw)':-2"));
+    }
+    match ext {
+        "webp" => {
+            args.push("-c:v".into());
+            args.push("libwebp".into());
+            args.push("-quality".into());
+            args.push(quality.clamp(1, 100).to_string());
+            args.push("-compression_level".into());
+            args.push("4".into());
+        }
+        "jpg" | "jpeg" => {
+            // ffmpeg mjpeg qscale 2 (best) .. 31 (smallest)
+            let qv = (31 - ((quality.clamp(1, 100) * 29) / 100)).clamp(2, 31);
+            args.push("-q:v".into());
+            args.push(qv.to_string());
+        }
+        "png" => {
+            args.push("-compression_level".into());
+            args.push("9".into());
+        }
+        "avif" => {
+            args.push("-c:v".into());
+            args.push("libaom-av1".into());
+            args.push("-still-picture".into());
+            args.push("1".into());
+            let crf = (63 - ((quality.clamp(1, 100) * 50) / 100)).clamp(10, 60);
+            args.push("-crf".into());
+            args.push(crf.to_string());
+        }
+        _ => {}
+    }
+    args.push(output.to_string_lossy().into_owned());
+    let out = Command::new("ffmpeg")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("ffmpeg error: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().last().unwrap_or("ffmpeg failed").to_string());
+    }
+    Ok(())
+}
+
+fn run_ffmpeg_with_progress(
+    args: &[String],
+    id: u64,
+    duration_secs: f64,
+    tx: &mpsc::Sender<WorkerEvent>,
+    cancel: &CancelHandle,
+) -> Result<(), String> {
+    let mut child = Command::new("ffmpeg")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("No se pudo lanzar ffmpeg: {e}"))?;
+    cancel.set_pid(Some(child.id()));
+
+    let mut speed = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                break;
+            }
+            if let Some(val) = line.strip_prefix("speed=") {
+                speed = val.trim().to_string();
+            } else if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<f64>() {
+                    let secs = us / 1_000_000.0;
+                    let pct = if duration_secs > 0.1 {
+                        (secs / duration_secs).clamp(0.02, 0.99) as f32
+                    } else {
+                        0.5
+                    };
+                    let _ = tx.send(WorkerEvent::Progress {
+                        id,
+                        progress: pct,
+                        speed: speed.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    cancel.set_pid(None);
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(err.lines().last().unwrap_or("ffmpeg error").to_string());
+    }
+    Ok(())
+}
+
+fn which_exists(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
