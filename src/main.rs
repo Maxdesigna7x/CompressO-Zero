@@ -459,6 +459,12 @@ impl CompressOApp {
         let _ = Command::new("xdg-open").arg(dir).spawn();
     }
 
+    fn item_display_dims(item: &MediaItem) -> (u32, u32) {
+        let w = if item.display_width > 0 { item.display_width } else { item.width };
+        let h = if item.display_height > 0 { item.display_height } else { item.height };
+        (w, h)
+    }
+
     fn toggle_playback(&mut self) {
         let Some(item) = self.items.get(self.selected).cloned() else {
             return;
@@ -470,12 +476,13 @@ impl CompressOApp {
             self.player.stop();
         } else {
             let (pw, ph) = self.last_preview_px;
+            let (dw, dh) = Self::item_display_dims(&item);
             self.player.start(
                 item.path,
                 self.player.position_secs,
                 item.duration_secs,
-                item.display_width.max(item.width),
-                item.display_height.max(item.height),
+                dw,
+                dh,
                 pw,
                 ph,
             );
@@ -491,13 +498,14 @@ impl CompressOApp {
         }
         let target = (frac.clamp(0.0, 1.0) as f64) * item.duration_secs;
         let (pw, ph) = self.last_preview_px;
+        let (dw, dh) = Self::item_display_dims(&item);
         if self.player.playing {
             self.player.start(
                 item.path,
                 target,
                 item.duration_secs,
-                item.display_width.max(item.width),
-                item.display_height.max(item.height),
+                dw,
+                dh,
                 pw,
                 ph,
             );
@@ -704,12 +712,13 @@ impl CompressOApp {
                 if self.player.playing {
                     if let Some(item) = self.items.get(self.selected).cloned() {
                         let (pw, ph) = self.last_preview_px;
+                        let (dw, dh) = Self::item_display_dims(&item);
                         self.player.start(
                             item.path,
                             self.player.position_secs,
                             item.duration_secs,
-                            item.display_width.max(item.width),
-                            item.display_height.max(item.height),
+                            dw,
+                            dh,
                             pw,
                             ph,
                         );
