@@ -2,6 +2,10 @@
 
 Versión nativa de la interfaz y el flujo de [CompressO](https://github.com/codeforreal1/compressO) migrada a la **arquitectura Zero (Opción C)**: Rust puro + protocolo Wayland directo (`zero-engine`) + rasterizador propio, sin WebKit2GTK, sin GTK3/GTK4, sin JavaScript y sin XWayland.
 
+![Cola de vídeo e imagen con ajustes de calidad y formato de salida](capturas/cola.png)
+
+![Zona para añadir archivos a CompressO Zero](capturas/inicio.png)
+
 ## Comparativa medida en el mismo equipo
 
 | Métrica | CompressO original (Tauri + WebKit2GTK) | CompressO Zero (Rust + Wayland directo) |
