@@ -12,6 +12,9 @@ tmp=$(mktemp "$dest/.$bin.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 install -m755 "${CARGO_TARGET_DIR:-target}/release/$bin" "$tmp"
 mv -fT "$tmp" "$dest/$bin"
+for asset in Poppins-Regular.ttf Poppins-SemiBold.ttf Poppins-OFL.txt; do
+    install -Dm644 "assets/$asset" "$data/$id/$asset"
+done
 install -Dm644 "assets/$id.png" "$data/icons/hicolor/512x512/apps/$id.png"
 install -Dm644 "assets/$id-256.png" "$data/icons/hicolor/256x256/apps/$id.png"
 if command -v gtk-update-icon-cache >/dev/null; then

@@ -8,6 +8,7 @@ pub enum Theme {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub theme: Theme,
     pub output_suffix: String,
@@ -39,6 +40,7 @@ pub struct HistoryEntry {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HistoryStore {
     pub entries: Vec<HistoryEntry>,
 }
@@ -52,10 +54,27 @@ impl HistoryStore {
     }
 }
 
+fn atomic_write_json(path: &std::path::Path, json: &str) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn config_path() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config")
         });
     base.join("compresso-zero").join("config.json")
@@ -63,8 +82,10 @@ pub fn config_path() -> PathBuf {
 
 pub fn history_path() -> PathBuf {
     let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
                 .join(".local")
                 .join("share")
@@ -81,11 +102,8 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(cfg: &AppConfig) {
     let p = config_path();
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(p, json);
+        atomic_write_json(&p, &json);
     }
 }
 
@@ -98,10 +116,7 @@ pub fn load_history() -> HistoryStore {
 
 pub fn save_history(store: &HistoryStore) {
     let p = history_path();
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(p, json);
+        atomic_write_json(&p, &json);
     }
 }

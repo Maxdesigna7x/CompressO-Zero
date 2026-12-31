@@ -1,5 +1,6 @@
-use crate::media::{PreviewBitmap, extract_video_frame_at};
+use crate::media::{PreviewBitmap, extract_video_frame_at, ffmpeg_safe_path};
 use std::io::{Read, Write};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,24 +23,26 @@ pub struct VideoPlayer {
     stop_flag: Option<Arc<AtomicBool>>,
     pids: Arc<Mutex<Vec<u32>>>,
     rx: Option<mpsc::Receiver<PlayerMsg>>,
-    recycle_tx: Option<mpsc::SyncSender<Vec<u32>>>,
+    notify: Option<UnixDatagram>,
 }
 
 fn build_seek_ffmpeg(path: &Path, start_s: f64) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+    let safe_path = ffmpeg_safe_path(path);
     if start_s > 2.0 {
         let fast = format!("{:.3}", start_s - 1.5);
-        cmd.args(["-ss", &fast, "-i"]).arg(path).args(["-ss", "1.500"]);
+        cmd.args(["-ss", &fast, "-i"])
+            .arg(&safe_path)
+            .args(["-ss", "1.500"]);
     } else {
         let exact = format!("{:.3}", start_s.max(0.0));
-        cmd.arg("-i").arg(path).args(["-ss", &exact]);
+        cmd.arg("-i").arg(&safe_path).args(["-ss", &exact]);
     }
     cmd
 }
 
 fn spawn_audio_sink() -> Option<std::process::Child> {
-    // Prefer native PipeWire (pw-cat) for <15ms latency, fallback to paplay
     Command::new("pw-cat")
         .args([
             "--playback",
@@ -73,8 +76,28 @@ fn spawn_audio_sink() -> Option<std::process::Child> {
         })
 }
 
+fn register_pid(pids: &Arc<Mutex<Vec<u32>>>, stop: &Arc<AtomicBool>, pid: u32) -> bool {
+    let Ok(mut g) = pids.lock() else {
+        return false;
+    };
+    if stop.load(Ordering::SeqCst) {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        return false;
+    }
+    g.push(pid);
+    true
+}
+
+fn unregister_pid(pids: &Arc<Mutex<Vec<u32>>>, pid: u32) {
+    if let Ok(mut g) = pids.lock() {
+        g.retain(|&p| p != pid);
+    }
+}
+
 impl VideoPlayer {
-    pub fn new() -> Self {
+    pub fn new(notify: Option<UnixDatagram>) -> Self {
         Self {
             playing: false,
             muted: false,
@@ -83,7 +106,7 @@ impl VideoPlayer {
             stop_flag: None,
             pids: Arc::new(Mutex::new(Vec::new())),
             rx: None,
-            recycle_tx: None,
+            notify,
         }
     }
 
@@ -100,7 +123,6 @@ impl VideoPlayer {
             }
         }
         self.rx = None;
-        self.recycle_tx = None;
     }
 
     pub fn reset(&mut self, duration_secs: f64) {
@@ -109,20 +131,13 @@ impl VideoPlayer {
         self.duration_secs = duration_secs;
     }
 
-    /// Give a consumed frame buffer back to the decoder thread for zero-allocation reuse!
-    pub fn recycle(&self, bmp: PreviewBitmap) {
-        if let Some(tx) = &self.recycle_tx {
-            let _ = tx.try_send(bmp.pixels);
-        }
-    }
-
-    /// Decode video at exact target display box `(max_w, max_h)` in native BGRA AND audio in sample-accurate PCM
-    /// using the IDENTICAL hybrid seek (`-ss fast -i file -ss fine`) and synchronized barrier start!
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         path: PathBuf,
         start_secs: f64,
         duration_secs: f64,
+        source_fps: f64,
         display_w: u32,
         display_h: u32,
         max_w: i32,
@@ -149,23 +164,28 @@ impl VideoPlayer {
             (640, 360)
         };
 
+        let fps = if source_fps.is_finite() && source_fps >= 10.0 {
+            source_fps.clamp(15.0, 60.0)
+        } else {
+            30.0
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(stop.clone());
-        let pids = self.pids.clone();
+        let pids = Arc::new(Mutex::new(Vec::new()));
+        self.pids = pids.clone();
         let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(2);
-        let (rec_tx, rec_rx) = mpsc::sync_channel::<Vec<u32>>(3);
         self.rx = Some(rx);
-        self.recycle_tx = Some(rec_tx);
         let muted = self.muted;
+        let notify = self.notify.as_ref().and_then(|s| s.try_clone().ok());
 
-        // Barrier synchronizes video frame 0 and audio sample 0 so they start at the EXACT same instant!
         let barrier = if !muted {
             Some(Arc::new(Barrier::new(2)))
         } else {
             None
         };
 
-        // 1. Sample-accurate Audio Thread (identical hybrid seek -> raw s16le 48kHz -> pw-cat/paplay)
+        // 1. Sample-accurate Audio Thread — pre-spawns pw-cat/paplay BEFORE barrier for ~0ms A/V sync!
         if let Some(bar_a) = barrier.clone() {
             let path_a = path.clone();
             let stop_a = stop.clone();
@@ -174,14 +194,7 @@ impl VideoPlayer {
                 let mut cmd = build_seek_ffmpeg(&path_a, start_s);
                 let Ok(mut dec) = cmd
                     .args([
-                        "-vn",
-                        "-f",
-                        "s16le",
-                        "-ar",
-                        "48000",
-                        "-ac",
-                        "2",
-                        "-",
+                        "-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "-",
                     ])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -191,36 +204,61 @@ impl VideoPlayer {
                     bar_a.wait();
                     return;
                 };
-                if let Ok(mut g) = pids_a.lock() {
-                    g.push(dec.id());
+                let dec_pid = dec.id();
+                if !register_pid(&pids_a, &stop_a, dec_pid) {
+                    bar_a.wait();
+                    let _ = dec.wait();
+                    return;
                 }
 
-                let mut first_buf = [0u8; 3840]; // 20ms of 48kHz stereo s16le
+                let mut first_buf = [0u8; 3840];
                 let Some(mut dec_out) = dec.stdout.take() else {
                     bar_a.wait();
                     let _ = dec.kill();
                     let _ = dec.wait();
+                    unregister_pid(&pids_a, dec_pid);
                     return;
                 };
                 let first_n = dec_out.read(&mut first_buf).unwrap_or(0);
-                // Sync with video frame 0 before opening audio sink!
+                // Pre-spawn audio sink BEFORE barrier so audio starts with 0ms startup lag!
+                let sink_opt = if first_n > 0 && !stop_a.load(Ordering::SeqCst) {
+                    spawn_audio_sink()
+                } else {
+                    None
+                };
+                let sink_pid = sink_opt.as_ref().map(|s| s.id());
+                if let Some(spid) = sink_pid
+                    && !register_pid(&pids_a, &stop_a, spid)
+                {
+                    bar_a.wait();
+                    let _ = dec.kill();
+                    let _ = dec.wait();
+                    unregister_pid(&pids_a, dec_pid);
+                    if let Some(mut s) = sink_opt {
+                        let _ = s.wait();
+                    }
+                    return;
+                }
+
                 bar_a.wait();
                 if first_n == 0 || stop_a.load(Ordering::SeqCst) {
                     let _ = dec.kill();
                     let _ = dec.wait();
+                    unregister_pid(&pids_a, dec_pid);
+                    if let Some(mut s) = sink_opt {
+                        let _ = s.kill();
+                        let _ = s.wait();
+                        if let Some(spid) = sink_pid {
+                            unregister_pid(&pids_a, spid);
+                        }
+                    }
                     return;
                 }
 
-                let Some(mut sink) = spawn_audio_sink() else {
-                    let _ = dec.kill();
-                    let _ = dec.wait();
-                    return;
-                };
-                if let Ok(mut g) = pids_a.lock() {
-                    g.push(sink.id());
-                }
-                if let Some(mut sink_in) = sink.stdin.take() {
-                    if sink_in.write_all(&first_buf[..first_n]).is_ok() {
+                if let Some(mut sink) = sink_opt {
+                    if let Some(mut sink_in) = sink.stdin.take()
+                        && sink_in.write_all(&first_buf[..first_n]).is_ok()
+                    {
                         let mut buf = [0u8; 8192];
                         while !stop_a.load(Ordering::SeqCst) {
                             match dec_out.read(&mut buf) {
@@ -233,31 +271,27 @@ impl VideoPlayer {
                             }
                         }
                     }
+                    let _ = sink.kill();
+                    let _ = sink.wait();
+                    if let Some(spid) = sink_pid {
+                        unregister_pid(&pids_a, spid);
+                    }
                 }
                 let _ = dec.kill();
                 let _ = dec.wait();
-                let _ = sink.kill();
-                let _ = sink.wait();
+                unregister_pid(&pids_a, dec_pid);
             });
         }
 
         // 2. Frame-accurate Video Thread
         std::thread::spawn(move || {
-            let fps = 30.0f64;
             let vf = format!(
-                "scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear,fps={fps}"
+                "scale=trunc(iw*sar/2)*2:ih:flags=fast_bilinear,setsar=1,scale={dw}:{dh}:flags=fast_bilinear,fps={fps:.3}"
             );
             let mut cmd = build_seek_ffmpeg(&path, start_s);
             let Ok(mut child) = cmd
                 .args([
-                    "-an",
-                    "-vf",
-                    &vf,
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "bgra",
-                    "-",
+                    "-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "bgra", "-",
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -268,11 +302,19 @@ impl VideoPlayer {
                     b.wait();
                 }
                 let _ = tx.send(PlayerMsg::Ended);
+                if let Some(ref n) = notify {
+                    let _ = n.send(&[1]);
+                }
                 return;
             };
 
-            if let Ok(mut g) = pids.lock() {
-                g.push(child.id());
+            let child_pid = child.id();
+            if !register_pid(&pids, &stop, child_pid) {
+                if let Some(b) = barrier {
+                    b.wait();
+                }
+                let _ = child.wait();
+                return;
             }
 
             let pixel_count = (dw as usize) * (dh as usize);
@@ -298,7 +340,6 @@ impl VideoPlayer {
                     let elapsed = t0.elapsed();
                     frame_idx += 1;
 
-                    // Drop late frames so video NEVER falls behind audio!
                     if elapsed > target_t + Duration::from_millis(40) {
                         continue;
                     }
@@ -312,12 +353,7 @@ impl VideoPlayer {
                         break;
                     }
 
-                    let mut pixels = rec_rx
-                        .try_recv()
-                        .ok()
-                        .filter(|v| v.len() == pixel_count)
-                        .unwrap_or_else(|| vec![0u32; pixel_count]);
-
+                    let mut pixels = vec![0u32; pixel_count];
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             raw.as_ptr(),
@@ -325,30 +361,39 @@ impl VideoPlayer {
                             frame_bytes,
                         );
                     }
+                    // Ensure alpha byte is 0xff so Wayland surface stays opaque.
+                    for p in &mut pixels {
+                        *p |= 0xff000000;
+                    }
 
                     let pos_secs =
                         (start_s + (frame_idx as f64) / fps).min(duration_secs.max(start_s));
-                    let bmp = PreviewBitmap {
-                        width: dw as i32,
-                        height: dh as i32,
-                        pixels,
-                    };
-                    if let Err(mpsc::TrySendError::Full(PlayerMsg::Frame { bitmap, .. })) =
-                        tx.try_send(PlayerMsg::Frame { bitmap: bmp, pos_secs })
+                    let bmp = PreviewBitmap::from_opaque_vec(dw as i32, dh as i32, pixels);
+                    if tx
+                        .try_send(PlayerMsg::Frame {
+                            bitmap: bmp,
+                            pos_secs,
+                        })
+                        .is_ok()
+                        && let Some(ref n) = notify
                     {
-                        drop(bitmap);
+                        let _ = n.send(&[1]);
                     }
                 }
             }
-            if !synced {
-                if let Some(b) = barrier {
-                    b.wait();
-                }
+            if !synced
+                && let Some(b) = barrier
+            {
+                b.wait();
             }
             let _ = child.kill();
             let _ = child.wait();
+            unregister_pid(&pids, child_pid);
             if !stop.load(Ordering::SeqCst) {
                 let _ = tx.send(PlayerMsg::Ended);
+                if let Some(ref n) = notify {
+                    let _ = n.send(&[1]);
+                }
             }
         });
     }
@@ -358,12 +403,16 @@ impl VideoPlayer {
         self.position_secs = target_secs.max(0.0);
         let (tx, rx) = mpsc::sync_channel::<PlayerMsg>(1);
         self.rx = Some(rx);
+        let notify = self.notify.as_ref().and_then(|s| s.try_clone().ok());
         std::thread::spawn(move || {
             if let Some(bmp) = extract_video_frame_at(&path, target_secs) {
                 let _ = tx.try_send(PlayerMsg::Frame {
                     bitmap: bmp,
                     pos_secs: target_secs,
                 });
+                if let Some(ref n) = notify {
+                    let _ = n.send(&[1]);
+                }
             }
         });
     }
@@ -378,9 +427,7 @@ impl VideoPlayer {
                         if !scrubbing {
                             self.position_secs = pos_secs;
                         }
-                        if let Some(prev) = latest.replace(bitmap) {
-                            self.recycle(prev);
-                        }
+                        latest = Some(bitmap);
                     }
                     PlayerMsg::Ended => {
                         ended = true;
